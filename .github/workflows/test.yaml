@@ -1,31 +1,31 @@
-name : tests
+name: tests
 
 on: #-> run if push in main or open pull request
     push:
         branches: [main]
-    pull_request
+    pull_request:
 
-job:
+jobs:
     pytest:
-        run-on: unbuntu-latest
+        runs-on: ubuntu-latest
         env: #-> check out run on API or local
             ENV: ci
             GCP_PROJECT: dummy-project
         steps:
-            - name: Checkout code
-              uses: actions/checkout@v4
+            -   name: Checkout code
+                uses: actions/checkout@v4
 
-            - name: Set up python
-              uses: actions/setup-python@v5
-              with:
-                python-version: "3.14"
-                cache: pip
+            -   name: Set up python
+                uses: actions/setup-python@v5
+                with:
+                    python-version: "3.14"
+                    cache: pip
             
-            - name: Install dependencies
-              run: |
-                python -m pip install --upgrade pip
-                pip install -r requirement.txt
-                pip install -e
+            -   name: Install dependencies
+                run: |
+                    python -m pip install --upgrade pip
+                    pip install -r requirements.txt
+                    pip install -e .
 
-            - name: Run tests
-              run: pytest test -v
+            -   name: Run tests
+                run: pytest test -v
