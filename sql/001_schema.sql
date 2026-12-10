@@ -9,6 +9,7 @@ create table if not exists `${CLEAN}.artists` (
     run_id string not null,
     fetched_at timestamp not null,
     load_timestamp timestamp not null,
+    notes string,
     primary key (artist_id, chart_week_start) not enforced
 )
 cluster by artist_id;
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS `${CLEAN}.artist_channels` (
     run_id string not null,
     fetched_at timestamp not null,
     load_timestamp timestamp not null,
+    notes string,
     primary key(artist_id, channel_id) not enforced
 )
 cluster by artist_id, channel_id;
@@ -43,6 +45,7 @@ CREATE TABLE IF NOT EXISTS `${RAW}.staging_artists` (
     run_id string not null,
     batch_id string,
     fetched_at timestamp not null,
+    notes string,
     load_timestamp timestamp not null
 )
 partition by date(load_timestamp)
@@ -64,8 +67,14 @@ create table if not exists `${RAW}.staging_artist_channels`(
     batch_id string,
     run_id string not null,
     fetched_at timestamp not null,
+    notes string,
     load_timestamp timestamp not null
 )
 partition by date(load_timestamp)
 cluster by run_id
 options (partition_expiration_days = 7);
+-- Bảng tạo trước khi thêm cột notes: bổ sung cột (idempotent)
+alter table `${CLEAN}.artists` add column if not exists notes string;
+alter table `${CLEAN}.artist_channels` add column if not exists notes string;
+alter table `${RAW}.staging_artists` add column if not exists notes string;
+alter table `${RAW}.staging_artist_channels` add column if not exists notes string;
