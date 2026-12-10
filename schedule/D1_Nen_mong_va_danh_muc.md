@@ -87,7 +87,7 @@
 2. Bật API:
    ```bash
    gcloud services enable youtube.googleapis.com bigquery.googleapis.com \
-     secretmanager.googleapis.com compute.googleapis.com logging.googleapis.com \
+     secretmanager.googleapis.com compute.googleapụp ảnh danh sách API đã bật is.com logging.googleapis.com \
      apikeys.googleapis.com
    ```
 3. Tạo API key chỉ dùng được cho YouTube Data API v3 và lưu vào Secret Manager:

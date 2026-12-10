@@ -5,7 +5,7 @@ from pathlib import Path
 from string import Template
 
 from google.cloud import bigquery
-
+from datetime import datetime, timezone
 from youtube_etl.config import settings
 
 @lru_cache(maxsize=1)
@@ -20,6 +20,7 @@ def render_sql(sql : str)->str:
     return Template(sql).substitute(
         RAW=settings.BQ_RAW_DATASET,
         CLEAN = settings.BQ_CLEAN_DATASET,
+        RAW_RETENTION_DAYS = settings.RAW_RETENTION_DAYS,
     )
 
 def apply_sql(path : str | Path) -> None:
@@ -55,3 +56,17 @@ def merge(sql:str, params: dict[str, str] | None= None) -> int:
     job = get_client().query(render_sql(sql), job_config=job_config)
     job.result()
     return job.num_dml_affected_rows or 0
+
+def to_api_response_row(run_id, endpoint, params, response, units=1)-> dict:
+    now=datetime.now(timezone.utc).isoformat()
+    return {
+        "run_id": run_id,
+        "endpoint": endpoint,
+        "request_params": params,
+        "response_json": response,
+        "item_count": len(response.get("items",[])),
+        "page_token": None,
+        "quota_units": units,
+        "fetched_at": now,
+        "load_timestamp": now,
+    }

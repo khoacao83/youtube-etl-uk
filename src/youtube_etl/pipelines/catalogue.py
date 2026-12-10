@@ -81,3 +81,58 @@ def normalize_chart(
         writer.writerows(rows_to_write)
 
     return output_path
+
+excepted_row=100
+staging_table="${RAW}.staging_artists"
+
+def read_catalogue(csv_path:str | Path)-> list[dict]:
+    with open(csv_path, "r", encoding="utf-8", newline="")as f:
+        return list(csv.DictReader(f))
+
+def validate_catalogue(rows: list[dict]) -> None:
+    if len(rows)!=excepted_row:
+        raise ValueError(f"Need as least {excepted_row} rows, find {len(rows)}")
+
+    rank = [int(r["rank"]) for r in rows]
+    if sorted(rank) != list(range(1,excepted_row+1)):
+        raise ValueError(f"Rank must be count 1-100, not matched")
+
+    ids = [r["artist_id"] for r in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"artist_id duplictae")
+
+def prepare_staging_rows(rows: list[dict], run_id: str, load_timestamp: str):
+    return[
+        {
+            "artist_id": r["artist_id"],
+            "rank": int(r["rank"]),
+            "artist_name": r["artist_name"],
+            "chart_week_start": r["chart_week_start"],
+            "chart_week_end": r["chart_week_end"],
+            "source_url": r["source_url"] or None,
+            "fetched_at": r["fetched_at"],
+            "chart_artist_url": r.get("chart_artist_url") or None,
+            "run_id": run_id,
+            "batch_id": None,
+            "load_timestamp": load_timestamp
+        }
+        for r in rows
+    ]
+
+def load_catalouge(csv_path: str | Path, merge_sql_path: str | Path, run_id: str)-> dict:
+    from youtube_etl.warehouse import load_rows, merge
+
+    rows= read_catalogue(csv_path)
+    validate_catalogue(rows)
+
+    load_timestamp= datetime.now(timezone.utc).isoformat()
+    staging_row=prepare_staging_rows(rows, run_id, load_timestamp)
+
+    staged=load_rows(staging_table, staging_row)
+    if staged!= len(staging_row):
+        raise RuntimeError(f"staging just get {staged}/len({staging_row}) row, stop before MERGE")
+    
+    sql=Path(merge_sql_path).read_text(encoding="utf-8")
+    merged= merge(sql, {"run_id": run_id})
+
+    return {"run_id": run_id, "staged_rows": staged, "merged_rows": merged}

@@ -7,8 +7,14 @@ name="youtube_etl"
 version="0.1.0"
 description="Youtube ETL Top 100 UK"
 readme="README.md"
-requires-python=">=3.9"
-dependencies=[]
+requires-python=">=3.11"
+
+dependencies=[
+    "pydantic-settings>=2.0",
+    "google-cloud-secret-manager>=2.20",
+    "google-api-python-client>=2.130",
+]
 
 [tool.setuptools.packages.find]
 where=["src"]
+

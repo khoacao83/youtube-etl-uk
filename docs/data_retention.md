@@ -41,6 +41,6 @@ Người dùng trên YouTube có quyền sửa, xóa bình luận hoặc xóa t�
    clean.comments                           │ 30 ngày                                  │ Xóa sau 30 ngày hoặc khi gốc bị xóa                │ Tuân thủ bảo vệ quyền riêng tư người dùng và quyền xóa nội dung.
    clean.video_stats_history                │ 365 ngày (hoặc không giới hạn)           │ Partition theo ngày UTC                            │ Tuân thủ ngoại lệ Section III.E.2 cho dữ liệu phân tích chuỗi thời gian (metrics trending).
    raw.api_responses                        │ 30 ngày                                  │ Tự động xóa (Table Partition Expiration = 30 days) │ Chỉ lưu raw payload phục vụ audit và debug.
-   raw.staging_*                            │ 1 ngày                                   │ Truncate sau mỗi run MERGE                         │ Dữ liệu trung chuyển tạm thời.
+   raw.staging_*                            │ 7 ngày                                   │ Truncate sau mỗi run MERGE                         │ Dữ liệu trung chuyển tạm thời.
    raw.pipeline_checkpoints                 │ Không giới hạn                           │ Ghi đè trạng thái mới nhất                         │ Dữ liệu trạng thái vận hành của pipeline, không chứa nội dung YouTube.
    raw.pipeline_runs                        │ 180 ngày                                 │ Lưu log vận hành                                   │ Dữ liệu giám sát hệ thống (logs/audit).
