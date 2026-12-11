@@ -13,6 +13,7 @@ dependencies=[
     "pydantic-settings>=2.0",
     "google-cloud-secret-manager>=2.20",
     "google-api-python-client>=2.130",
+    "tenacity>=9.0",
 ]
 
 [tool.setuptools.packages.find]

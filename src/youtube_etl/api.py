@@ -14,8 +14,52 @@ from googleapiclient.discovery import Resource, build
 
 from youtube_etl.config import settings
 
+import json, time, uuid
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+import httplib2
+from googleapiclient.errors import HttpError
+
 from collections.abc import Iterator, Iterable
+
+from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_random_exponential
+
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from youtube_etl.quota import QuotaBudget
+
+UNIT_COST: dict[str, int]={
+    "channels.list":1,
+    "playlistItems.list": 1,
+    "videos.list":1,
+    "commentThreads.list":1,
+    "comments.list":1,
+    "search.list":100,
+}
+class YouTubeApiError(Exception): ...
+class BudgetExhausted(YouTubeApiError):...
+class QuotaExceeded(YouTubeApiError):...
+class CommentsDisabled(YouTubeApiError):...
+class NotFound(YouTubeApiError):...
+
+NOT_FOUND_REASON={"videoNotFound", "channelNotFound", "playlistNotFound", "commentThreadNotFound"}
+
+def _reason(err: HttpError)-> str:
+    try:
+        return json.loads(err.content)["error"]["errors"][0]["reason"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return ""
+def _classify(err: HttpError) -> YouTubeApiError | None:
+    status, reason= int(err.resp.status), _reason(err)
+    if reason in {"quotaExceeded","dailyLimitExceeded"}:
+        return QuotaExceeded(reason)
+    if reason == "commentsDisabled":
+        return CommentsDisabled(reason)
+    if status == 404 or reason in NOT_FOUND_REASON:
+        return NotFound(reason or "404")
+    return None
+
 
 def read_secret(secret_name: str)-> str:
     client=secretmanager.SecretManagerServiceClient()
@@ -43,7 +87,8 @@ def get_youtube_client() -> Resource:
     return build(
         "youtube","v3",
         developerKey=get_api_key(),
-        cache_discovery=False, #turn off file_cache warming
+        http=httplib2.Http(timeout=settings.API_TIMEOUT_SEC),
+        cache_discovery=False,
         num_retries=3,  # auto retry when get errors 5xx or 429
     )
 
@@ -112,3 +157,56 @@ def channels_list(
         -(-len(unique_ids) // MAX_IDS_REQUESTS)
     )
     return results
+
+MAX_RETRIED=5
+RETRYABLE_STATUS={429, 500, 502, 503, 504}
+_WAIT = wait_random_exponential(multiplier=1, max=20) # backoff mũ + jitter; test sẽ thay bằng wait_none()
+
+def _is_retryable(exc: BaseException)-> bool:
+    if isinstance(exc, HttpError):
+        return int(exc.resp.status) in RETRYABLE_STATUS
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+@dataclass(frozen=True)
+class ApiResult:
+    data:dict
+    endpoint: str
+    units: int
+    request_id: str
+    attempts: int
+    elapsed_ms: int
+
+def call(endpoint: str, *, budget: "QuotaBudget", task: str | None=None, **params) -> ApiResult:
+    if endpoint not in UNIT_COST:
+        raise ValueError(f"Endpoint not declaration UNIT_COST: {endpoint}")
+    resource, method = endpoint.split(".")
+    youtube = get_youtube_client()
+    request_id =uuid.uuid4().hex
+    started = time.monotonic()
+    attempts =0
+
+    def _once()-> dict:
+        nonlocal attempts
+        if not budget.can_spend(endpoint, task):
+            raise BudgetExhausted(f"{endpoint} (task={task}) out budget")
+        attempts +=1
+        budget.spend(endpoint, task)
+        request = getattr(getattr(youtube, resource)(), method)(**params)
+        try:
+            return request.execute(num_retries=0)
+        except HttpError as e:
+            mapped = _classify(e)
+            if mapped:
+                raise mapped from e
+            raise
+    data=Retrying(
+        retry=retry_if_exception(_is_retryable),
+        stop=stop_after_attempt(MAX_RETRIED+1),
+        wait=_WAIT,
+        reraise=True,
+    )(_once)
+    units = UNIT_COST[endpoint] * attempts
+    logger.info("api_call endpoint=%s request_id=%s units=%d attempts=%d",
+                endpoint, request_id, units, attempts)
+    return ApiResult(data, endpoint, units, request_id, attempts,
+                     int((time.monotonic() - started) * 1000))
