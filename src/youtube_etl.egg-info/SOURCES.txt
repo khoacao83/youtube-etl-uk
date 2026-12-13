@@ -5,6 +5,7 @@ src/youtube_etl/__main__.py
 src/youtube_etl/api.py
 src/youtube_etl/cli.py
 src/youtube_etl/config.py
+src/youtube_etl/quota.py
 src/youtube_etl/runs.py
 src/youtube_etl/warehouse.py
 src/youtube_etl.egg-info/PKG-INFO
@@ -13,4 +14,9 @@ src/youtube_etl.egg-info/dependency_links.txt
 src/youtube_etl.egg-info/requires.txt
 src/youtube_etl.egg-info/top_level.txt
 src/youtube_etl/pipelines/catalogue.py
+src/youtube_etl/pipelines/channels.py
+src/youtube_etl/pipelines/smoke.py
+test/test_api.py
 test/test_catalogue.py
+test/test_channels.py
+test/test_quota.py

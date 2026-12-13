@@ -64,7 +64,7 @@ def read_used_units(qday: date) -> tuple[int, int]:
     from youtube_etl.warehouse import get_client, render_sql
     sql = render_sql("""
         SELECT COALESCE(SUM(units_total), 0) AS total,
-               COALESCE(SUM(SAFE_CAST(JSON_VALUE(units_by_endpoint, '$."search.list"') AS INT64)), 0) AS search
+               COALESCE(SUM(SAFE_CAST(JSON_VALUE(units_by_endpoint, '$$."search.list"') AS INT64)), 0) AS search
         FROM `${RAW}.pipeline_runs`
         WHERE quota_day = @quota_day
     """)

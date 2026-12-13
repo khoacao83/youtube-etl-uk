@@ -19,3 +19,6 @@ dependencies=[
 [tool.setuptools.packages.find]
 where=["src"]
 
+[tool.pytest.ini_options]
+markers = ["integration: cần BigQuery thật (dataset dev), chạy bằng tay"]
+addopts = "-m 'not integration'"
