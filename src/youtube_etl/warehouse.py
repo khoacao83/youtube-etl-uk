@@ -71,7 +71,9 @@ def merge(sql:str, params: dict[str, str] | None= None) -> int:
     job.result()
     return job.num_dml_affected_rows or 0
 
-def _param(name: str, value) -> bigquery.ScalarQueryParameter:
+def _param(name: str, value):
+    if isinstance(value, (list, tuple)):
+        return bigquery.ArrayQueryParameter(name, "STRING", list(value))
     if isinstance(value, bool):  bq_type="BOOL"
     elif isinstance(value, int): bq_type="INT64"
     elif isinstance(value, float): bq_type="FLOAT64"
@@ -120,3 +122,13 @@ def to_api_response_row(run_id, endpoint, params, response, units=1)-> dict:
         "fetched_at": now,
         "load_timestamp": now,
     }
+
+def execute(sql: str, params: dict |None=None)-> int:
+    cfg = bigquery.QueryJobConfig(query_parameters=[_param(k,v) for k,v in (params or {}).items()])
+    job= get_client().query(render_sql(sql), job_config=cfg)
+    job.result()
+    return job.num_dml_affected_rows or 0
+
+def query_rows(sql: str, params: dict | None=None)-> list[dict]:
+    cfg = bigquery.QueryJobConfig(query_parameters=[_param(k,v) for k,v in (params or {}).items()])
+    return [dict(r) for r in get_client().query(render_sql(sql), job_config=cfg).result()]

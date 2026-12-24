@@ -80,6 +80,10 @@ def cmd_check_channels(arg: argparse.Namespace)->None:
     if not _print_status_check(read_channels_csv(arg.csv)):
         raise SystemExit(1)
 
+def cmd_run(arg: argparse.Namespace)-> None:
+    from youtube_etl.runner import run
+    run(arg.task, arg.max_artists, arg.trigger, arg.max_backlog_pages)
+
 def build_parser()-> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="youtube-etl",
@@ -116,6 +120,14 @@ def build_parser()-> argparse.ArgumentParser:
     p=sub.add_parser("check-channels", help="compare status counts: CSV vs clean.artist_channels")
     p.add_argument("--csv", type=Path, default=CHANNELS_CSV)
     p.set_defaults(func=cmd_check_channels)
+
+    p=sub.add_parser("run", help="chạy pipeline theo --task")
+    p.add_argument("--task", action="append", required=True, choices=["videos","stats","comments"])
+    p.add_argument("--max-artists", type=int, default=None)
+    p.add_argument("--max-backlog-pages", type=int, default=5, help="số trang backlog tối đa mõi kênh chảy run")
+    p.add_argument("--trigger", choices=["timer", "manual","manual_validation"], default="manual")
+    p.set_defaults(func=cmd_run)
+
     return parser
 
 def main(argvs: list[str] | None = None)-> None:
