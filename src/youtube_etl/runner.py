@@ -81,7 +81,17 @@ where c.status = "VERIFIED" AND c.uploads_playlist_id is not null
 order by top.rank
 """
 
-def select_artists(max_artists: int | None)-> list[dict]:
+SELECT_ARTISTS_BY_ID="""
+select c.artist_id, c.channel_id, c.uploads_playlist_id
+from  `${CLEAN}.artist_channels` c
+where c.artist_id in unnest(@artist_id)
+    and c.status = "VERIFIED"
+    and c.uploads_playlist_id is not null
+order by c.artist_id
+"""
+def select_artists(max_artists: int | None, artist_ids: list[str] | None=None)-> list[dict]:
+    if artist_ids:
+        return query_rows(SELECT_ARTISTS_BY_ID, {"artist_id": artist_ids})
     if max_artists ==0:
         return []
     else:
@@ -89,17 +99,18 @@ def select_artists(max_artists: int | None)-> list[dict]:
 
 TASKS ={"videos": run_videos, "stats": run_stats, "comments": run_comments}
 
-def run(tasks: list[str], max_artists: int | None=None, trigger: str="manual", max_backlog_pages : int =5)-> str:
-    ctx= start_run(trigger)
-    ctx.max_backlog_pages = max_backlog_pages 
-    status="FAILED"
+def run(tasks: list[str],max_artists: int | None = None,trigger: str = "manual",
+        max_backlog_pages: int = 5,artist_ids: list[str] | None = None,) -> str:
+    ctx = start_run(trigger)
+    ctx.max_backlog_pages = max_backlog_pages
+    status = "FAILED"
     try:
-        artists = select_artists(max_artists)
+        artists = select_artists(max_artists, artist_ids)
         ORDER = ["stats", "videos", "comments"]
         for t in sorted(tasks, key=ORDER.index):
-            log_event(ctx,"task_started", task=t, artist=len(artists))
+            log_event(ctx, "task_started", task=t, artist=len(artists))
             TASKS[t](ctx, artists)
-        status="SUCCESS"
+        status = "SUCCESS"
     except (BudgetExhausted, QuotaExceeded) as e:
         status= "DEFERRED"
         ctx.errors_by_type[type(e).__name__]+=1

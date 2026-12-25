@@ -1,0 +1,7 @@
+{"ts": "2026-12-25T05:42:54.353997+00:00", "run_id": "20261225T054253Z-818c95", "task": null, "artist_id": null, "event": "run_started", "quota_day": "2026-12-24", "run_cap": 4500}
+{"ts": "2026-12-25T05:42:55.109265+00:00", "run_id": "20261225T054253Z-818c95", "task": "stats", "artist_id": null, "event": "task_started", "artist": 1}
+{"ts": "2026-12-25T05:42:56.029933+00:00", "run_id": "20261225T054253Z-818c95", "task": "stats", "artist_id": null, "event": "stats_all_done"}
+{"ts": "2026-12-25T05:42:56.030023+00:00", "run_id": "20261225T054253Z-818c95", "task": "videos", "artist_id": null, "event": "task_started", "artist": 1}
+{"ts": "2026-12-25T05:43:52.868878+00:00", "run_id": "20261225T054253Z-818c95", "task": "comments", "artist_id": null, "event": "task_started", "artist": 1}
+{"ts": "2026-12-25T05:43:53.726663+00:00", "run_id": "20261225T054253Z-818c95", "task": "comments_a", "artist_id": null, "event": "comments_a_no_videos"}
+{"ts": "2026-12-25T05:43:55.342485+00:00", "run_id": "20261225T054253Z-818c95", "task": null, "artist_id": null, "event": "run_finished", "status": "SUCCESS", "units": 8}

@@ -82,7 +82,14 @@ def cmd_check_channels(arg: argparse.Namespace)->None:
 
 def cmd_run(arg: argparse.Namespace)-> None:
     from youtube_etl.runner import run
-    run(arg.task, arg.max_artists, arg.trigger, arg.max_backlog_pages)
+    tasks=list(dict.fromkeys(arg.task)) if arg.task else ["stats","videos","comments"]
+    artist_ids=(
+        [x.strip() for x in arg.artist_id.split(",") if x.strip()]
+        if arg.artist_id
+        else None
+    )
+    # pyrefly: ignore[unexpected-keyword]
+    run(tasks, max_artists=arg.max_artists, max_backlog_pages=arg.max_backlog_pages, artist_ids=artist_ids, trigger=arg.trigger)
 
 def build_parser()-> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -122,7 +129,8 @@ def build_parser()-> argparse.ArgumentParser:
     p.set_defaults(func=cmd_check_channels)
 
     p=sub.add_parser("run", help="chạy pipeline theo --task")
-    p.add_argument("--task", action="append", required=True, choices=["videos","stats","comments"])
+    p.add_argument("--task", action="append", default=None, choices=["videos","stats","comments"])
+    p.add_argument("--artist-id", default=None, help="danh sách artist_id cách nhau bằng dấu phẩy, ex: id1, id2, id3")
     p.add_argument("--max-artists", type=int, default=None)
     p.add_argument("--max-backlog-pages", type=int, default=5, help="số trang backlog tối đa mõi kênh chảy run")
     p.add_argument("--trigger", choices=["timer", "manual","manual_validation"], default="manual")
