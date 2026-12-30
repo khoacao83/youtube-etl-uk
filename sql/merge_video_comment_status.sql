@@ -5,11 +5,11 @@ using (
 ) S 
 on T.video_id = S.video_id
 when matched then update set
-    comment_fetch_status= S.comment_fetch_status,
-    threads_fetched = S.threads_fetched,
-    replies_fetched= S.replies_fetched,
-    comment_count_at_fetch=S.comment_count_at_fetch,
-    last_fetched_at=S.last_fetched_at
+    comment_fetch_status = S.comment_fetch_status,
+    threads_fetched = COALESCE(T.threads_fetched, 0) + COALESCE(S.threads_fetched, 0),
+    replies_fetched = COALESCE(T.replies_fetched, 0) + COALESCE(S.replies_fetched, 0),
+    comment_count_at_fetch = COALESCE(S.comment_count_at_fetch, T.comment_count_at_fetch),
+    last_fetched_at = S.last_fetched_at
 when not matched then insert
     (video_id, comment_fetch_status, threads_fetched, replies_fetched, comment_count_at_fetch, last_fetched_at)
 values(

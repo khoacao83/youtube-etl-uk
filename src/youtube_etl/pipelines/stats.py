@@ -25,6 +25,8 @@ def stats_batch(ctx, ch, video_ids, checkpoint=None):
     now = datetime.now(timezone.utc).isoformat()
     params={"part":"statistics", "id":",".join(video_ids)}
     res = call("videos.list", budget=ctx.budget, task="stats",**params)
+    log_event(ctx, "api_call", task="stats", artist_id=ch["artist_id"],
+              endpoint=res.endpoint, request_id=res.request_id, units=res.units, attempts=res.attempts)
     items= res.data.get("items",[])
 
     returned = {it["id"] for it in items}

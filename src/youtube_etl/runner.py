@@ -67,7 +67,16 @@ def finish_run(ctx, status:str)-> None:
         "errors_by_type": json.dumps(ctx.errors_by_type),
         "backlog": json.dumps(ctx.backlog),
     })
-    log_event(ctx, "run_finished", status=status, units=ctx.budget.spent_total)
+    log_event(
+        ctx,
+        "run_finished",
+        status=status,
+        units=ctx.budget.spent_total,
+        units_by_endpoint=dict(ctx.budget.spent_by_endpoint),
+        rows_by_table=dict(ctx.rows_by_table),
+        errors_by_type=dict(ctx.errors_by_type),
+        backlog=ctx.backlog,
+    )
 
 SELECT_ARTISTS = """
 WITH top AS(

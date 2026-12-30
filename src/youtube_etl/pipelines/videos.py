@@ -66,6 +66,8 @@ def process_batch(ctx, ch, video_ids, raw_rows, checkpoint=None):
     if video_ids:
         params={"part": PARTS, "id":",".join(video_ids)}
         res= call("videos.list", budget=ctx.budget, task="videos", **params)
+        log_event(ctx, "api_call", task="videos", artist_id=ch["artist_id"],
+                  endpoint=res.endpoint, request_id=res.request_id, units=res.units, attempts=res.attempts)
         items=res.data.get("items",[])
         raw_rows.append(to_api_response_row(ctx.run_id, "videos.list", params, res.data, res.units))
         if len(items)<len(video_ids):
@@ -86,6 +88,8 @@ def list_page(ctx, ch, token, raw_rows):
     if token:
         params["pageToken"]=token
     res = call("playlistItems.list", budget=ctx.budget, task="videos", **params)
+    log_event(ctx, "api_call", task="videos", artist_id=ch["artist_id"],
+              endpoint=res.endpoint, request_id=res.request_id, units=res.units, attempts=res.attempts)
     raw_rows.append(to_api_response_row(ctx.run_id, "playlistItems.list", params, res.data, res.units))
     ids= [it["contentDetails"]["videoId"] for it in res.data.get("items",[])]
     return ids, res.data.get("nextPageToken")

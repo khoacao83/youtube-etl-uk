@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     RAW_RETENTION_DAYS: int= 30
     STATS_RETENTION_DAYS: int = 365
     COMMENT_RETENTION_DAYS: int = 30
-    REFRESH_RETRNTION_DAYS: int = 30
+    REFRESH_AFTER_DAYS: int = 30
     AUTHOR_HASH_SALT: SecretStr = SecretStr("")
 
     YOUTUBE_API_KEY_SECRET: str = ""

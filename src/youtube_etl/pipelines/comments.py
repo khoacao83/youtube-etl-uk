@@ -98,6 +98,8 @@ def fetch_replies(ctx, thread:dict, video:dict, now:str, raw_rows: list)->dict[s
             if token:
                 params["pageToken"]=token
             res=call("comments.list", budget=ctx.budget, task="comments_a", **params)
+            log_event(ctx, "api_call", task="comments_a", artist_id=video["artist_id"], video_id=video["video_id"],
+                      endpoint=res.endpoint, request_id=res.request_id, units=res.units, attempts=res.attempts)
             raw_rows.append(to_api_response_row(ctx.run_id, "comments.list", params, res.data, res.units))
             for r in res.data.get("items",[]):
                 replies_by_id[r["id"]]=to_comment_row(r, video, now, parent_comment_id=parent_id, is_reply=True)
@@ -182,6 +184,8 @@ def fetch_video_comments(ctx, video: dict)-> None:
             if token:
                 params["pageToken"]=token
             res = call("commentThreads.list", budget=ctx.budget, task="comments_a", **params)
+            log_event(ctx, "api_call", task="comments_a", artist_id=video["artist_id"], video_id=vid,
+                      endpoint=res.endpoint, request_id=res.request_id, units=res.units, attempts=res.attempts)
             raw_rows.append(
                 to_api_response_row(ctx.run_id, "commentThreads.list", params, res.data, res.units)
 
@@ -231,14 +235,14 @@ def fetch_video_comments(ctx, video: dict)-> None:
             watermark_dict=capped_wm, page_token=token, cp_status="PARTIAL_CAPPED",
         )
     except CommentsDisabled:
-        log_event(ctx, "comments_disabled", task="comment_a", artist_id=video["artist_id"], video_id=vid)
+        log_event(ctx, "comments_disabled", task="comments_a", artist_id=video["artist_id"], video_id=vid)
         commit_video_batch(
             ctx, video, {}, raw_rows,
             fetch_status="DISABLED", threads_fetched=0, replies_fetched=0,
             watermark_dict=wm, page_token=None, cp_status="DONE",
         )
     except NotFound:
-        log_event(ctx, "comment_video_not_found", task="comment_a", artist_id=video["artist_id"], video_id=vid)
+        log_event(ctx, "comment_video_not_found", task="comments_a", artist_id=video["artist_id"], video_id=vid)
         commit_video_batch(
             ctx, video, {}, raw_rows,
             fetch_status="NOT_FOUND", threads_fetched=0, replies_fetched=0,

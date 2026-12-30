@@ -72,3 +72,4 @@ API key nằm trong Secret Manager (`youtube-api-key`), không đặt trong repo
 | `python -m youtube_etl verify-channels` | T2: `channels.list` theo batch 50, cập nhật `artist_channels.csv`, MERGE `clean.artist_channels` |
 | `python -m youtube_etl load-channels` | Nạp lại `artist_channels.csv` không gọi API |
 | `python -m youtube_etl check-channels` | So số đếm theo `status` giữa CSV và BigQuery |
+| `python -m youtube_etl run --env dev --artist-id <ids>` | Chạy các pipeline `stats`, `videos`, `comments` theo ngân sách quota và ghi `raw.pipeline_runs` |

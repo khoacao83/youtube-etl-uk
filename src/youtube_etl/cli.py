@@ -81,6 +81,13 @@ def cmd_check_channels(arg: argparse.Namespace)->None:
         raise SystemExit(1)
 
 def cmd_run(arg: argparse.Namespace)-> None:
+    if arg.env:
+        from youtube_etl.config import settings
+        from youtube_etl.warehouse import get_client
+        settings.ENV = arg.env
+        settings.BQ_RAW_DATASET = f"yt_uk_{arg.env}_raw"
+        settings.BQ_CLEAN_DATASET = f"yt_uk_{arg.env}_clean"
+        get_client.cache_clear()
     from youtube_etl.runner import run
     tasks=list(dict.fromkeys(arg.task)) if arg.task else ["stats","videos","comments"]
     artist_ids=(
@@ -129,6 +136,7 @@ def build_parser()-> argparse.ArgumentParser:
     p.set_defaults(func=cmd_check_channels)
 
     p=sub.add_parser("run", help="chạy pipeline theo --task")
+    p.add_argument("--env", choices=["dev", "prod"], default=None, help="môi trường chạy (dev|prod), ghi đè ENV từ .env")
     p.add_argument("--task", action="append", default=None, choices=["videos","stats","comments"])
     p.add_argument("--artist-id", default=None, help="danh sách artist_id cách nhau bằng dấu phẩy, ex: id1, id2, id3")
     p.add_argument("--max-artists", type=int, default=None)
