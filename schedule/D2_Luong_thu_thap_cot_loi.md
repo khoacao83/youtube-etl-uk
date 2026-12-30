@@ -250,14 +250,14 @@
 
 ## Checklist cuối ngày D2
 
-- [ ] `api.py` đếm unit, phân loại lỗi, retry; `quota.py` có test mốc Pacific
-- [ ] Transaction MERGE + checkpoint có test rollback
-- [ ] Schema `002`, `003` đủ bảng
-- [ ] Runner ghi `pipeline_runs` đầy đủ
-- [ ] Videos, stats, comments A chạy thật cho 3 nghệ sĩ
-- [ ] Chạy lại không nhân bản (có truy vấn làm bằng chứng)
-- [ ] 100 nghệ sĩ có trạng thái kênh, ≥ 85 `VERIFIED`
-- [ ] `daily_log.md` D2 và commit hash
+- [x] `api.py` đếm unit, phân loại lỗi, retry; `quota.py` có test mốc Pacific
+- [x] Transaction MERGE + checkpoint có test rollback
+- [x] Schema `002`, `003` đủ bảng
+- [x] Runner ghi `pipeline_runs` đầy đủ
+- [x] Videos, stats, comments A chạy thật cho 3 nghệ sĩ
+- [x] Chạy lại không nhân bản (có truy vấn làm bằng chứng)
+- [x] 100 nghệ sĩ có trạng thái kênh, ≥ 85 `VERIFIED`
+- [x] `daily_log.md` D2 và commit hash
 
 ## Rủi ro trong ngày và cách xử lý
 
