@@ -10,7 +10,7 @@ from youtube_etl.pipelines.videos import run_videos
 from youtube_etl.runs import log_event, new_run_id
 from youtube_etl.warehouse import execute, query_rows
 from youtube_etl.pipelines.stats import run_stats
-from youtube_etl.pipelines.comments import run_comments
+from youtube_etl.pipelines.comments import require_salt, run_comments
 
 @dataclass
 class RunContext:
@@ -36,11 +36,13 @@ def git_commit()-> str:
     except (OSError, subprocess.CalledProcessError):
         return "Unknown"
 
-def start_run(trigger: str)-> RunContext:
+def start_run(trigger: str, max_units: int | None=None)-> RunContext:
     now=datetime.now(timezone.utc)  #phòng trường hợp chạy vào 23h59 và nếu now() đc gọi lại lần nữa thì rơi vào khả năng tính cho ngày hôm sau.
     qday=quota_day(now)
     used, search_used = read_used_units(qday)
     ctx=RunContext(run_id=new_run_id(), snapshot_date=now.date(), quota_day=qday, budget=QuotaBudget.from_settings(used, search_used))
+    if max_units is not None:
+        ctx.budget.run_cap = min(ctx.budget.run_cap, max_units)
     execute(INSERT_RUN, {"run_id":ctx.run_id, "env":settings.ENV,"trigger": trigger,"started_at":now, 
                         "quota_day":qday, "snapshot_date": ctx.snapshot_date, "git_commit": git_commit()})
     log_event(ctx, "run_started", quota_day=qday, run_cap=ctx.budget.run_cap)
@@ -99,21 +101,30 @@ where c.artist_id in unnest(@artist_id)
 order by c.artist_id
 """
 def select_artists(max_artists: int | None, artist_ids: list[str] | None=None)-> list[dict]:
-    if artist_ids:
-        return query_rows(SELECT_ARTISTS_BY_ID, {"artist_id": artist_ids})
+    """Kênh VERIFIED của các nghệ sĩ cần chạy. Không tìm ra kênh nào là lỗi, để run không báo SUCCESS với 0 unit."""
+    if artist_ids is not None:
+        rows = query_rows(SELECT_ARTISTS_BY_ID, {"artist_id": artist_ids})
+        missing = sorted(set(artist_ids) - {r["artist_id"] for r in rows})
+        if missing or not rows:
+            raise ValueError(f"artist_id gõ sai hoặc chưa có kênh VERIFIED: {missing}")
+        return rows
     if max_artists ==0:
         return []
-    else:
-        return query_rows(SELECT_ARTISTS, {"limit":max_artists or 1000})
+    rows = query_rows(SELECT_ARTISTS, {"limit":max_artists or 1000})
+    if not rows:
+        raise ValueError("Không có kênh VERIFIED nào. Đã chạy load-catalogue và load-channels chưa?")
+    return rows
 
 TASKS ={"videos": run_videos, "stats": run_stats, "comments": run_comments}
 
 def run(tasks: list[str],max_artists: int | None = None,trigger: str = "manual",
-        max_backlog_pages: int = 5,artist_ids: list[str] | None = None,) -> str:
-    ctx = start_run(trigger)
+        max_backlog_pages: int = 5,artist_ids: list[str] | None = None, max_units:int | None=None) -> str:
+    ctx = start_run(trigger, max_units)
     ctx.max_backlog_pages = max_backlog_pages
     status = "FAILED"
     try:
+        if "comments" in tasks:
+            require_salt()  # sai cấu hình thì dừng ngay, trước khi stats và videos tốn quota
         artists = select_artists(max_artists, artist_ids)
         ORDER = ["stats", "videos", "comments"]
         for t in sorted(tasks, key=ORDER.index):

@@ -2,7 +2,8 @@
 -   lru_cache: chỉ đọc secret và tạo client một lần cho mỗi lần chạy. Mỗi lần đọc Secret Manager đều tốn một request có tính phí.
 -   Thứ tự ưu tiên: đọc Secret Manager trước, sau đó mới tới .env. Trên prod sẽ không có key nằm trong file.
                     Không log key: chỉ ghi ra key lấy từ nguồn nào.
--   developerKey: API key chỉ đọc được dữ liệu public (videos, channels, playlistItems, commentThreads), đủ cho bài toán Top 100 UK. Không cần OAuth.
+-   API key chỉ đọc được dữ liệu public (videos, channels, playlistItems, commentThreads), đủ cho bài toán Top 100 UK. Không cần OAuth.
+-   Key gửi qua header, không đặt trên URL: HttpError luôn in kèm URL, nên key trên URL sẽ lọt ra log và traceback.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from googleapiclient.discovery import Resource, build
 
 from youtube_etl.config import settings
 
-import json, time, uuid
+import http.client, json, ssl, time, uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 import httplib2
@@ -42,6 +43,8 @@ class BudgetExhausted(YouTubeApiError):...
 class QuotaExceeded(YouTubeApiError):...
 class CommentsDisabled(YouTubeApiError):...
 class NotFound(YouTubeApiError):...
+class InvalidPageToken(YouTubeApiError):
+    """Token phân trang hỏng hoặc hết hạn: nơi gọi phải bỏ token và quét lại từ đầu."""
 
 NOT_FOUND_REASON={"videoNotFound", "channelNotFound", "playlistNotFound", "commentThreadNotFound"}
 
@@ -50,7 +53,7 @@ def _reason(err: HttpError)-> str:
         return json.loads(err.content)["error"]["errors"][0]["reason"]
     except (ValueError, KeyError, IndexError, TypeError):
         return ""
-def _classify(err: HttpError) -> YouTubeApiError | None:
+def _classify(err: HttpError, has_page_token: bool = False) -> YouTubeApiError | None:
     status, reason= int(err.resp.status), _reason(err)
     if reason in {"quotaExceeded","dailyLimitExceeded"}:
         return QuotaExceeded(reason)
@@ -58,6 +61,8 @@ def _classify(err: HttpError) -> YouTubeApiError | None:
         return CommentsDisabled(reason)
     if status == 404 or reason in NOT_FOUND_REASON:
         return NotFound(reason or "404")
+    if status == 400 and has_page_token:    # invalidPageToken, hoặc processingFailure do token cũ
+        return InvalidPageToken(reason or "400")
     return None
 
 
@@ -81,13 +86,17 @@ def get_api_key()-> str:
         "Need API key: add YOUTUBE_API_KEY(recommend) or YOUTUBE_API_KEY"
     )
 
+class _KeyInHeaderHttp(httplib2.Http):
+    def request(self, uri, method="GET", body=None, headers=None, **kwargs):
+        headers = {**(headers or {}), "x-goog-api-key": get_api_key()}
+        return super().request(uri, method, body=body, headers=headers, **kwargs)
+
 @lru_cache(maxsize=1)
 #tham số được truyền vào build() và retry khi tải dsicovery docs
 def get_youtube_client() -> Resource:
     return build(
         "youtube","v3",
-        developerKey=get_api_key(),
-        http=httplib2.Http(timeout=settings.API_TIMEOUT_SEC),
+        http=_KeyInHeaderHttp(timeout=settings.API_TIMEOUT_SEC),
         cache_discovery=False,
         num_retries=3,  # auto retry when get errors 5xx or 429
     )
@@ -160,12 +169,17 @@ def channels_list(
 
 MAX_RETRIED=5
 RETRYABLE_STATUS={429, 500, 502, 503, 504}
+RATE_LIMIT_REASON={"rateLimitExceeded", "userRateLimitExceeded"}    # YouTube trả 403, không phải 429
+# OSError gồm timeout, reset, SSL, mất mạng; httplib2 bọc lỗi DNS thành ServerNotFoundError (không phải OSError)
+NETWORK_ERRORS=(OSError, httplib2.ServerNotFoundError, http.client.HTTPException)
 _WAIT = wait_random_exponential(multiplier=1, max=20) # backoff mũ + jitter; test sẽ thay bằng wait_none()
 
 def _is_retryable(exc: BaseException)-> bool:
     if isinstance(exc, HttpError):
-        return int(exc.resp.status) in RETRYABLE_STATUS
-    return isinstance(exc, (TimeoutError, ConnectionError))
+        return int(exc.resp.status) in RETRYABLE_STATUS or _reason(exc) in RATE_LIMIT_REASON
+    if isinstance(exc, ssl.SSLCertVerificationError):   # sai chứng chỉ thì gọi lại cũng vô ích
+        return False
+    return isinstance(exc, NETWORK_ERRORS)
 
 @dataclass(frozen=True)
 class ApiResult:
@@ -195,7 +209,7 @@ def call(endpoint: str, *, budget: "QuotaBudget", task: str | None=None, **param
         try:
             return request.execute(num_retries=0)
         except HttpError as e:
-            mapped = _classify(e)
+            mapped = _classify(e, has_page_token="pageToken" in params)
             if mapped:
                 raise mapped from e
             raise

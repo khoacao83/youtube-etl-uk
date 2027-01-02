@@ -1,6 +1,8 @@
+-- Khử trùng trong nguồn: một batch gồm nhiều lệnh API, và nhánh "not matched" sẽ insert cả hai dòng nếu S trùng khóa
 merge `${CLEAN}.video_stats_history` T
 using (select* from `${RAW}.staging_video_stats`
-        where run_id= @run_id and batch_id=@batch_id) S
+        where run_id= @run_id and batch_id=@batch_id
+        qualify row_number() over (partition by video_id, snapshot_date order by snapshot_ts)=1) S
 on T.video_id = S.video_id and T.snapshot_date=S.snapshot_date
     and T.snapshot_date=@snapshot_date
 when not matched then insert

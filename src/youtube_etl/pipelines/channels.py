@@ -78,6 +78,17 @@ def validate_channels(rows: list[dict], artist_ids: set[str]) -> list[str]:
     return errors
 
 
+def require_valid(rows: list[dict], artist_ids: set[str]) -> None:
+    errors = validate_channels(rows, artist_ids)
+    if errors:
+        raise ValueError("CSV không hợp lệ:\n  " + "\n  ".join(errors))
+
+
+def has_channel(row: dict) -> bool:
+    """Có channel_id thật (UC...). Handle @... chưa tra được hoặc dòng NEEDS_DISCOVERY chỉ nằm trong CSV."""
+    return row["channel_id"].startswith("UC")
+
+
 # ---------- So khớp tên ----------
 
 def normalize_name(text: str) -> str:
@@ -194,6 +205,9 @@ def verify_channels(csv_path: str | Path, artists_csv: str | Path, run_id: str,
     rows = read_channels_csv(csv_path)
     artists = {r["artist_id"]: r["artist_name"]
                for r in csv.DictReader(open(artists_csv, encoding="utf-8"))}
+    unknown = sorted({r["artist_id"] for r in rows} - set(artists))
+    if unknown:  # kiểm trước khi gọi API để khỏi tốn quota
+        raise ValueError(f"artist_id không có trong artists.csv: {unknown}")
 
     targets = [r for r in rows if r["channel_id"] and r["status"] != "REJECTED"]
     handles = [r["channel_id"] for r in targets if r["channel_id"].startswith("@")]
@@ -210,6 +224,8 @@ def verify_channels(csv_path: str | Path, artists_csv: str | Path, run_id: str,
             r = apply_api_result({**r, "channel_id": cid}, by_id.get(cid), artists[r["artist_id"]], now)
         out.append(r)
 
+    # Kiểm trước khi ghi: handle và ID có thể cùng trỏ về một kênh, tạo ra dòng trùng
+    require_valid(out, set(artists))
     if write:
         write_channels_csv(csv_path, out)
 
@@ -230,8 +246,8 @@ def prepare_staging_rows(rows: list[dict], run_id: str, load_timestamp: str,
     fetched_at = fetched_at or load_timestamp
     out = []
     for r in rows:
-        if not r["channel_id"]:
-            continue  # NEEDS_DISCOVERY chưa có kênh: chỉ nằm trong CSV
+        if not has_channel(r):
+            continue
         s = stats.get(r["channel_id"], {})
         out.append({
             "artist_id": r["artist_id"],
@@ -259,9 +275,7 @@ def load_channels(rows: list[dict], artists_csv: str | Path, merge_sql_path: str
     from youtube_etl.warehouse import load_rows, merge
 
     artist_ids = {r["artist_id"] for r in csv.DictReader(open(artists_csv, encoding="utf-8"))}
-    errors = validate_channels(rows, artist_ids)
-    if errors:
-        raise ValueError("CSV không hợp lệ:\n  " + "\n  ".join(errors))
+    require_valid(rows, artist_ids)
 
     load_ts = datetime.now(timezone.utc).isoformat()
     staging = prepare_staging_rows(rows, run_id, load_ts, stats, fetched_at)
@@ -282,6 +296,6 @@ def compare_status_counts(rows: list[dict]) -> tuple[dict, dict]:
 
     from youtube_etl.warehouse import get_client, render_sql
 
-    csv_counts = dict(Counter(r["status"] for r in rows if r["channel_id"]))
+    csv_counts = dict(Counter(r["status"] for r in rows if has_channel(r)))
     bq_counts = {row["status"]: row["n"] for row in get_client().query(render_sql(COUNT_SQL)).result()}
     return csv_counts, bq_counts

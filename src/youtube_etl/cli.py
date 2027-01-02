@@ -80,6 +80,12 @@ def cmd_check_channels(arg: argparse.Namespace)->None:
     if not _print_status_check(read_channels_csv(arg.csv)):
         raise SystemExit(1)
 
+def _artist_ids(text: str)-> list[str]:
+    ids = list(dict.fromkeys(x.strip() for x in text.split(",") if x.strip()))
+    if not ids:     # ví dụ --artist-id "$BIEN_RONG": không được hiểu thành chạy tất cả
+        raise argparse.ArgumentTypeError("không có artist_id nào. Muốn chạy tất cả thì bỏ hẳn cờ này")
+    return ids
+
 def cmd_run(arg: argparse.Namespace)-> None:
     if arg.env:
         from youtube_etl.config import settings
@@ -89,14 +95,10 @@ def cmd_run(arg: argparse.Namespace)-> None:
         settings.BQ_CLEAN_DATASET = f"yt_uk_{arg.env}_clean"
         get_client.cache_clear()
     from youtube_etl.runner import run
-    tasks=list(dict.fromkeys(arg.task)) if arg.task else ["stats","videos","comments"]
-    artist_ids=(
-        [x.strip() for x in arg.artist_id.split(",") if x.strip()]
-        if arg.artist_id
-        else None
-    )
+    all_tasks=["videos","stats","comments"]
+    tasks=all_tasks if not arg.task or "all" in arg.task else list(dict.fromkeys(arg.task))
     # pyrefly: ignore[unexpected-keyword]
-    run(tasks, max_artists=arg.max_artists, max_backlog_pages=arg.max_backlog_pages, artist_ids=artist_ids, trigger=arg.trigger)
+    run(tasks, max_artists=arg.max_artists, max_backlog_pages=arg.max_backlog_pages, artist_ids=arg.artist_id, trigger=arg.trigger)
 
 def build_parser()-> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -137,8 +139,9 @@ def build_parser()-> argparse.ArgumentParser:
 
     p=sub.add_parser("run", help="chạy pipeline theo --task")
     p.add_argument("--env", choices=["dev", "prod"], default=None, help="môi trường chạy (dev|prod), ghi đè ENV từ .env")
-    p.add_argument("--task", action="append", default=None, choices=["videos","stats","comments"])
-    p.add_argument("--artist-id", default=None, help="danh sách artist_id cách nhau bằng dấu phẩy, ex: id1, id2, id3")
+    p.add_argument("--task", action="append", default=None, choices=["all","videos","stats","comments"])
+    p.add_argument("--max-units", type=int, default=None, help="trần unit của run này, chỉ hạ được trần mặc định")
+    p.add_argument("--artist-id", type=_artist_ids, default=None, help="danh sách artist_id cách nhau bằng dấu phẩy, ex: id1, id2, id3")
     p.add_argument("--max-artists", type=int, default=None)
     p.add_argument("--max-backlog-pages", type=int, default=5, help="số trang backlog tối đa mõi kênh chảy run")
     p.add_argument("--trigger", choices=["timer", "manual","manual_validation"], default="manual")

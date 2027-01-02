@@ -55,18 +55,14 @@ def test_commit_batch_rolls_back_first_merge_when_second_fails():
         assert loaded == 1
 
         # Câu 1 (MERGE_VIDEOS) hợp lệ; câu 2 (MERGE_CHECKPOINT) cố tình truyền
-        # JSON lỗi cho PARSE_JSON(@watermark) để lỗi runtime sau khi câu 1 đã chạy.
+        # JSON lỗi cho PARSE_JSON(@checkpoints) để lỗi runtime sau khi câu 1 đã chạy.
         with pytest.raises(RuntimeError, match="ROLLBACK"):
             commit_batch(
                 [MERGE_VIDEOS, MERGE_CHECKPOINT],
                 {
                     "run_id": run_id,
                     "batch_id": batch_id,
-                    "task_type": "videos_backlog",
-                    "entity_id": entity_id,
-                    "watermark": "{invalid-json",
-                    "page_token": None,
-                    "cp_status": "IN_PROCESS",
+                    "checkpoints": f'[{{"task_type": "videos_backlog", "entity_id": "{entity_id}", invalid-json',
                 },
             )
 

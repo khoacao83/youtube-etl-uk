@@ -1,29 +1,14 @@
 """Unit test offline cho pipelines/videos.py (Task 2.5)."""
 
-from collections import Counter
-from dataclasses import dataclass, field
-from datetime import date
-import json
+from types import SimpleNamespace
 
 import pytest
+from conftest import TODAY, http_error
 
-from youtube_etl.api import ApiResult
+from youtube_etl.api import BudgetExhausted
+from youtube_etl.batch import Batch
 from youtube_etl.pipelines import videos
-from youtube_etl.quota import QuotaBudget
-
-
-@dataclass
-class FakeCtx:
-    run_id: str = "20261230T000000Z-abc123"
-    snapshot_date: date = date(2026, 12, 30)
-    quota_day: date = date(2026, 12, 29)
-    budget: QuotaBudget = field(
-        default_factory=lambda: QuotaBudget(daily_limit=10_000, used_today=0)
-    )
-    max_backlog_pages: int = 5
-    rows_by_table: Counter = field(default_factory=Counter)
-    errors_by_type: Counter = field(default_factory=Counter)
-    backlog: dict = field(default_factory=dict)
+from youtube_etl.runs import TooManyErrors, WriteError
 
 
 CHANNEL = {
@@ -115,7 +100,7 @@ def test_classify_video_type():
 
 
 def test_to_video_row_and_to_stats_row():
-    ctx = FakeCtx()
+    ctx = SimpleNamespace(snapshot_date=TODAY)
     now = "2026-12-30T06:00:00+00:00"
     item = make_video_item("v1", duration="PT1M30S", stats={"viewCount": "500"})
 
@@ -149,245 +134,286 @@ def test_to_video_row_and_to_stats_row():
     }
 
 
-# ---------- process_batch, scan_new, scan_backlog, run_videos ----------
+# ---------- fetch_videos, scan_new, scan_backlog ----------
 
 
-def _patch_io(monkeypatch, api_handler):
-    """Mock api.call, warehouse.load_rows, warehouse.commit_batch và runs.log_event."""
-    loaded, committed, events = [], [], []
-
-    def fake_call(endpoint, *, budget, task=None, **params):
-        data = api_handler(endpoint, params)
-        return ApiResult(data=data, endpoint=endpoint, units=1, request_id="req", attempts=1, elapsed_ms=1)
-
-    def fake_load(table, rows, run_id=None, batch_id=None):
-        loaded.append((table, list(rows), run_id, batch_id))
-        return len(rows)
-
-    def fake_commit(stmts, params=None):
-        committed.append((list(stmts), dict(params or {})))
-        return len(stmts)
-
-    def fake_log(ctx, event, **kw):
-        events.append((event, kw))
-
-    monkeypatch.setattr(videos, "call", fake_call)
-    monkeypatch.setattr(videos, "load_rows", fake_load)
-    monkeypatch.setattr(videos, "commit_batch", fake_commit)
-    monkeypatch.setattr(videos, "log_event", fake_log)
-    return loaded, committed, events
+def ids(prefix, n):
+    return [f"{prefix}{i:03d}" for i in range(n)]
 
 
-def test_process_batch_loads_videos_stats_and_logs_missing(monkeypatch):
-    ctx = FakeCtx()
-    loaded, committed, events = _patch_io(
-        monkeypatch,
-        lambda ep, p: {"items": [make_video_item("v1")]},
-    )
+def test_fetch_videos_stages_videos_and_stats_and_logs_missing(world, capsys):
+    world.yt.gone = {"v_missing"}
+    ctx = world.ctx()
+    batch = Batch(ctx, videos.STEPS)
+    videos.fetch_videos(ctx, world.channel("a"), ["v1", "v_missing"], batch)
+    batch.flush()
 
-    raw_rows = [{"endpoint": "playlistItems.list"}]
-    cp = {
-        "task_type": "videos_backlog",
-        "entity_id": CHANNEL["channel_id"],
-        "watermark": json.dumps({"backlog_done": True}),
-        "page_token": None,
-        "cp_status": "DONE",
-    }
-    videos.process_batch(ctx, CHANNEL, ["v1", "v_missing"], raw_rows, checkpoint=cp)
-
-    assert raw_rows == []
-    assert ctx.rows_by_table["clean.videos"] == 1
-    assert any(ev == "video_missing" and kw["missing"] == 1 for ev, kw in events)
-
-    tables = [t for t, _, _, _ in loaded]
-    assert tables == [
-        videos.API_RESPONSES_TABLE,
-        "${RAW}.staging_videos",
-        "${RAW}.staging_video_stats",
-    ]
-    assert len(committed) == 1
-    stmts, params = committed[0]
-    assert stmts == [videos.MERGE_VIDEOS, videos.MERGE_STATS, videos.MERGE_CHECKPOINT]
-    assert params["task_type"] == "videos_backlog"
-    assert params["cp_status"] == "DONE"
+    assert set(world.bq.videos) == {"v1"}
+    assert set(world.bq.stats) == {("v1", "2026-12-30")}
+    # Đếm theo số dòng MERGE thật sự ghi, gồm cả stats, để đối chiếu khớp với BigQuery
+    assert ctx.rows_by_table == {"clean.videos": 1, "clean.video_stats_history": 1}
+    assert '"event": "video_missing", "missing": 1' in capsys.readouterr().out
 
 
-def test_process_batch_empty_ids_skips_videos_api(monkeypatch):
-    ctx = FakeCtx()
-    api_calls = []
+def test_scan_new_reads_until_stored_region_and_saves_checkpoint(world):
+    ch = world.add_channel("a", ids("new", 53) + ids("old", 100))
+    known = dict.fromkeys(ids("old", 100), "UCa")
+    ctx = world.ctx()
+    batch = Batch(ctx, videos.STEPS)
 
-    def handler(ep, p):
-        api_calls.append(ep)
-        return {}
+    assert videos.scan_new(ctx, ch, known, batch) is None
+    batch.flush()
 
-    loaded, committed, _ = _patch_io(monkeypatch, handler)
-    videos.process_batch(ctx, CHANNEL, [], [{"endpoint": "playlistItems.list"}], checkpoint=None)
-
-    assert api_calls == []
-    assert ctx.rows_by_table["clean.videos"] == 0
-    assert committed[0][0] == [videos.MERGE_VIDEOS, videos.MERGE_STATS]
-
-
-def test_scan_new_skips_when_known_empty(monkeypatch):
-    ctx = FakeCtx()
-    called = []
-    _patch_io(monkeypatch, lambda ep, p: called.append(ep) or {})
-    videos.scan_new(ctx, CHANNEL, set())
-    assert called == []
+    assert world.yt.count("playlistItems.list") == 2       # không đọc trang 3
+    assert set(world.bq.videos) == set(ids("new", 53))
+    # Lưu từ cũ đến mới
+    assert [p["id"].split(",")[0] for e, p in world.yt.calls if e == "videos.list"] == ["new052", "new002"]
+    cp = world.bq.checkpoints["videos_new", "UCa"]
+    assert cp["watermark"] == {"newest_video_id": "new000"} and cp["status"] == "DONE"
 
 
-def test_scan_new_stops_at_known_id_and_updates_checkpoint(monkeypatch):
-    ctx = FakeCtx()
-    pages = {
-        None: {
-            "items": [
-                {"contentDetails": {"videoId": "v_new_1"}},
-                {"contentDetails": {"videoId": "v_new_2"}},
-            ],
-            "nextPageToken": "p2",
-        },
-        "p2": {
-            "items": [
-                {"contentDetails": {"videoId": "v_new_3"}},
-                {"contentDetails": {"videoId": "v_old"}},
-                {"contentDetails": {"videoId": "v_older"}},
-            ],
-            "nextPageToken": "p3",
-        },
-    }
-    videos_calls = []
+def test_scan_new_without_new_video_still_records_raw_response(world):
+    ch = world.add_channel("a", ["v_old"])
+    ctx = world.ctx()
+    batch = Batch(ctx, videos.STEPS)
+    videos.scan_new(ctx, ch, {"v_old": "UCa"}, batch)
+    batch.flush()
 
-    def handler(ep, p):
-        if ep == "playlistItems.list":
-            return pages[p.get("pageToken")]
-        assert ep == "videos.list"
-        ids = p["id"].split(",")
-        videos_calls.append(ids)
-        return {"items": [make_video_item(v) for v in ids]}
-
-    _, committed, _ = _patch_io(monkeypatch, handler)
-    known = {"v_old"}
-    videos.scan_new(ctx, CHANNEL, known)
-
-    # Dừng ngay khi gặp v_old (không gọi p3), xử lý theo thứ tự đảo ngược (cũ -> mới)
-    assert videos_calls == [["v_new_3", "v_new_2", "v_new_1"]]
-    assert known == {"v_old", "v_new_1", "v_new_2", "v_new_3"}
-    assert len(committed) == 1
-    stmts, params = committed[0]
-    assert videos.MERGE_CHECKPOINT in stmts
-    assert params["task_type"] == "videos_new"
-    assert json.loads(params["watermark"]) == {"newest_video_id": "v_new_1"}
-    assert params["cp_status"] == "DONE"
+    assert [r["endpoint"] for r in world.bq.raw] == ["playlistItems.list"]
+    assert world.bq.commits == []
 
 
-def test_scan_new_no_fresh_still_records_raw_response(monkeypatch):
-    ctx = FakeCtx()
-    loaded, committed, _ = _patch_io(
-        monkeypatch,
-        lambda ep, p: {"items": [{"contentDetails": {"videoId": "v_old"}}]},
-    )
-
-    videos.scan_new(ctx, CHANNEL, {"v_old"})
-
-    assert len(loaded) == 1 and loaded[0][0] == videos.API_RESPONSES_TABLE
-    assert committed == []
+def test_scan_backlog_skips_when_already_done(world):
+    videos.scan_backlog(world.ctx(), world.channel("a"), {}, {"watermark": {"backlog_done": True}}, None)
+    assert world.yt.calls == []
 
 
-def test_scan_backlog_skips_when_already_done(monkeypatch):
-    ctx = FakeCtx()
-    called = []
-    _patch_io(monkeypatch, lambda ep, p: called.append(ep) or {})
+def test_scan_backlog_resumes_from_token_and_respects_page_cap(world):
+    ch = world.add_channel("a", ids("v", 300))
+    ctx = world.ctx(max_backlog_pages=2)
+    batch = Batch(ctx, videos.STEPS)
+    videos.scan_backlog(ctx, ch, {}, {"watermark": {"backlog_done": False}, "page_token": "50"}, batch)
+    batch.flush()
 
-    videos.scan_backlog(ctx, CHANNEL, set(), {"watermark": {"backlog_done": True}, "page_token": None})
-    assert called == []
-
-
-def test_scan_backlog_resumes_from_token_and_respects_page_cap(monkeypatch):
-    ctx = FakeCtx(max_backlog_pages=2)
-    pages = {
-        "tok1": {
-            "items": [
-                {"contentDetails": {"videoId": "v_known"}},
-                {"contentDetails": {"videoId": "v2"}},
-            ],
-            "nextPageToken": "tok2",
-        },
-        "tok2": {
-            "items": [{"contentDetails": {"videoId": "v3"}}],
-            "nextPageToken": "tok3",
-        },
-    }
-    videos_calls = []
-
-    def handler(ep, p):
-        if ep == "playlistItems.list":
-            return pages[p.get("pageToken")]
-        ids = p["id"].split(",")
-        videos_calls.append(ids)
-        return {"items": [make_video_item(v) for v in ids]}
-
-    _, committed, _ = _patch_io(monkeypatch, handler)
-    known = {"v_known"}
-    videos.scan_backlog(ctx, CHANNEL, known, {"watermark": {"backlog_done": False}, "page_token": "tok1"})
-
-    assert videos_calls == [["v2"], ["v3"]]
-    assert known == {"v_known", "v2", "v3"}
-    assert len(committed) == 2
-    # Trang cuối trong cap 2 vẫn còn tok3 -> IN_PROCESS
-    last_params = committed[-1][1]
-    assert json.loads(last_params["watermark"]) == {"backlog_done": False}
-    assert last_params["page_token"] == "tok3"
-    assert last_params["cp_status"] == "IN_PROCESS"
+    assert set(world.bq.videos) == set(ids("v", 150)[50:])
+    cp = world.bq.checkpoints["videos_backlog", "UCa"]
+    assert cp["watermark"] == {"backlog_done": False}
+    assert cp["page_token"] == "100" and cp["status"] == "IN_PROCESS"   # trang vừa đọc, để run sau đọc chồng 1 trang
 
 
-def test_scan_backlog_marks_done_when_no_next_token(monkeypatch):
-    ctx = FakeCtx(max_backlog_pages=5)
-
-    def handler(ep, p):
-        if ep == "playlistItems.list":
-            return {"items": [{"contentDetails": {"videoId": "v_last"}}]}
-        return {"items": [make_video_item("v_last")]}
-
-    _, committed, _ = _patch_io(monkeypatch, handler)
-    known = set()
-    videos.scan_backlog(ctx, CHANNEL, known, None)
-
-    assert known == {"v_last"}
-    assert len(committed) == 1
-    params = committed[0][1]
-    assert json.loads(params["watermark"]) == {"backlog_done": True}
-    assert params["page_token"] is None
-    assert params["cp_status"] == "DONE"
+def test_scan_backlog_marks_done_when_no_next_token(world):
+    ch = world.add_channel("a", ["v_last"])
+    videos.run_videos(world.ctx(), [ch])
+    cp = world.bq.checkpoints["videos_backlog", "UCa"]
+    assert cp["watermark"] == {"backlog_done": True}
+    assert cp["page_token"] is None and cp["status"] == "DONE"
 
 
-def test_run_videos_calls_scan_new_then_scan_backlog(monkeypatch):
-    ctx = FakeCtx()
-    order = []
+# ---------- run_videos qua nhiều run ----------
 
-    monkeypatch.setattr(
-        videos,
-        "query_rows",
-        lambda sql, params: [{"video_id": "v1"}],
-    )
-    monkeypatch.setattr(
-        videos,
-        "read_checkpoint",
-        lambda task_type, entity_id: {"watermark": {"backlog_done": False}, "page_token": "t1"},
-    )
-    monkeypatch.setattr(
-        videos,
-        "scan_new",
-        lambda c, ch, known: order.append(("new", ch["channel_id"], set(known))),
-    )
-    monkeypatch.setattr(
-        videos,
-        "scan_backlog",
-        lambda c, ch, known, cp: order.append(("backlog", ch["channel_id"], cp["page_token"])),
-    )
 
-    videos.run_videos(ctx, [CHANNEL])
+def run(world, *channels, **kw):
+    ctx = world.ctx(**kw)
+    videos.run_videos(ctx, list(channels))
+    return ctx
 
-    assert order == [
-        ("new", CHANNEL["channel_id"], {"v1"}),
-        ("backlog", CHANNEL["channel_id"], "t1"),
-    ]
+
+def test_backlog_completes_over_several_runs(world):
+    ch = world.add_channel("a", ids("v", 620))
+    for expected in (250, 500, 620):
+        run(world, ch)
+        assert len(world.bq.videos) == expected
+
+
+def test_videos_removed_between_runs_do_not_hide_others(world):
+    """Token của playlist là số thứ tự: gỡ 30 video thì 30 video bên dưới trôi lên trang đã đọc."""
+    ch = world.add_channel("a", ids("v", 620))
+    run(world, ch)
+    del world.yt.playlists["UUa"][:30]
+    for _ in range(2):
+        run(world, ch)
+    assert set(world.yt.playlists["UUa"]) <= set(world.bq.videos)
+
+
+def test_rerun_without_changes_costs_one_unit_and_no_commit(world):
+    ch = world.add_channel("a", ids("v", 120))
+    run(world, ch)
+    commits = len(world.bq.commits)
+    assert run(world, ch).budget.spent_total == 1
+    assert len(world.bq.commits) == commits
+
+
+def test_zero_backlog_pages_means_no_backlog(world):
+    ch = world.add_channel("a", ids("v", 10))
+    assert run(world, ch, max_backlog_pages=0).budget.spent_total == 0
+
+
+def test_new_videos_while_backlog_unfinished(world):
+    ch = world.add_channel("a", ids("v", 620))
+    run(world, ch)
+    world.yt.playlists["UUa"][:0] = ids("new", 70)
+    for _ in range(2):
+        run(world, ch)
+    assert len(world.bq.videos) == 690
+
+
+def test_more_than_five_pages_of_new_videos_leaves_no_gap(world):
+    ch = world.add_channel("a", ids("v", 60))
+    run(world, ch)
+    world.yt.playlists["UUa"][:0] = ids("new", 700)
+    for _ in range(3):
+        run(world, ch)
+    assert len(world.bq.videos) == 760
+    assert world.bq.checkpoints["videos_backlog", "UCa"]["watermark"] == {"backlog_done": True}
+
+
+def test_gap_survives_budget_running_out(world):
+    """Hết quota ngay sau khi lưu vài lô video mới thì đoạn chưa đọc bên dưới vẫn không bị quên."""
+    ch = world.add_channel("a", ids("v", 60))
+    run(world, ch)
+    world.yt.playlists["UUa"][:0] = ids("new", 700)
+    with pytest.raises(BudgetExhausted):
+        run(world, ch, units=7)     # 5 trang playlist + 2 lô videos.list
+    assert len(world.bq.videos) == 160
+    for _ in range(4):
+        run(world, ch)
+    assert len(world.bq.videos) == 760
+
+
+def test_videos_removed_before_the_gap_is_read_do_not_hide_others(world):
+    ch = world.add_channel("a", ids("v", 60))
+    run(world, ch)
+    world.yt.playlists["UUa"][:0] = ids("new", 700)
+    with pytest.raises(BudgetExhausted):
+        run(world, ch, units=7)
+    del world.yt.playlists["UUa"][:30]
+    for _ in range(4):
+        run(world, ch)
+    assert set(world.yt.playlists["UUa"]) <= set(world.bq.videos)
+
+
+def test_new_video_listed_below_a_stored_one_is_not_missed(world):
+    """Có thật ở playlist Michael Jackson: video đăng 24/04 nằm dưới video đăng 17/04."""
+    ch = world.add_channel("a", ids("v", 60))
+    run(world, ch)
+    world.yt.playlists["UUa"].insert(2, "late")
+    run(world, ch)
+    assert "late" in world.bq.videos
+
+
+def test_first_video_of_an_empty_channel_is_collected(world):
+    ch = world.add_channel("a", [])
+    run(world, ch)
+    world.yt.playlists["UUa"] = ["first"]
+    run(world, ch)
+    assert set(world.bq.videos) == {"first"}
+
+
+def test_dead_playlist_does_not_block_other_channels(world):
+    dead, ok = world.add_channel("dead", []), world.add_channel("ok", ids("v", 3))
+    world.yt.errors["UUdead"] = http_error(404, "playlistNotFound")
+    ctx = run(world, dead, ok)
+    assert len(world.bq.videos) == 3
+    assert ctx.errors_by_type == {"NotFound": 1}
+
+
+def test_all_channels_failing_is_not_success(world):
+    chans = [world.add_channel(n, ["v"]) for n in "ab"]
+    for c in chans:
+        world.yt.errors[c["uploads_playlist_id"]] = http_error(400, "badRequest")
+    with pytest.raises(TooManyErrors):
+        run(world, *chans)
+
+
+def test_error_streak_stops_before_burning_quota(world):
+    chans = [world.add_channel(str(i), ["v"]) for i in range(40)]
+    for c in chans:
+        world.yt.errors[c["uploads_playlist_id"]] = http_error(400, "badRequest")
+    with pytest.raises(TooManyErrors, match="10 lỗi liên tiếp"):
+        run(world, *chans)
+    assert len(world.yt.calls) == 10
+
+
+def test_expired_token_rescans_and_every_run_still_progresses(world):
+    """Token hết hạn ở mọi run vẫn phải xong, không kẹt mãi ở 5 trang đầu."""
+    ch = world.add_channel("a", ids("v", 620))
+    for expected in (250, 500, 620):
+        cp = world.bq.checkpoints.get(("videos_backlog", "UCa"))
+        world.yt.bad_tokens = {cp["page_token"]} if cp else set()
+        ctx = run(world, ch)
+        assert not world.yt.bad_tokens      # token hỏng đã thật sự được thử
+        assert len(world.bq.videos) == expected
+        assert not ctx.errors_by_type
+
+
+def test_shared_video_keeps_first_owner_and_is_fetched_once(world):
+    a, b = world.add_channel("a", ["shared", "a1"]), world.add_channel("b", ["shared", "b1"])
+    for _ in range(2):
+        run(world, a, b)
+    assert {v: r["channel_id"] for v, r in world.bq.videos.items()} == {"shared": "UCa", "a1": "UCa", "b1": "UCb"}
+    fetched = [v for e, p in world.yt.calls if e == "videos.list" for v in p["id"].split(",")]
+    assert sorted(fetched) == ["a1", "b1", "shared"]
+
+
+def test_channel_sharing_every_video_finishes_and_stays_cheap(world):
+    """Kênh VEVO có toàn bộ video trùng với kênh chính."""
+    a, vevo = world.add_channel("a", ids("v", 120)), world.add_channel("vevo", ids("v", 120))
+    run(world, a, vevo)
+    assert world.bq.checkpoints["videos_backlog", "UCvevo"]["watermark"] == {"backlog_done": True}
+    assert run(world, a, vevo).budget.spent_total == 2
+
+
+def test_videos_of_replaced_channel_move_to_the_new_one(world):
+    old, new = world.add_channel("old", ids("v", 3)), world.add_channel("new", ids("v", 3))
+    run(world, old)
+    world.bq.unverified = {"UCold"}
+    run(world, new)
+    assert {r["channel_id"] for r in world.bq.videos.values()} == {"UCnew"}
+
+
+def test_budget_exhausted_keeps_everything_already_paid_for(world):
+    chans = [world.add_channel(n, ids(n, 50)) for n in "abc"]
+    with pytest.raises(BudgetExhausted):
+        run(world, *chans, units=5)     # a và b xong (4 unit), c mới đọc được playlist
+    assert len(world.bq.videos) == 100
+    assert sum(r["quota_units"] for r in world.bq.raw) == 5
+    run(world, *chans)
+    assert len(world.bq.videos) == 150
+
+
+def test_many_quiet_channels_share_load_jobs(world):
+    chans = [world.add_channel(str(i), [f"v{i}"]) for i in range(89)]
+    run(world, *chans)
+    world.bq.loads.clear()
+    assert run(world, *chans).budget.spent_total == 89
+    assert world.bq.loads["${RAW}.api_responses"] == 9      # trước đây là 89
+
+
+def test_long_backlog_is_written_along_the_way(world):
+    """Kênh 6.000 video chạy một lượt phải ghi dần: tiến trình bị kill thì chỉ mất lô đang dở."""
+    ch = world.add_channel("a", ids("v", 6000))
+    run(world, ch, max_backlog_pages=200)
+    assert len(world.bq.videos) == 6000
+    assert len(world.bq.commits) == 240 // 10
+    # Mỗi lần ghi đều kèm checkpoint đúng bằng phần dữ liệu đã lưu
+    assert all("checkpoints" in params for params in world.bq.commits)
+
+
+def test_commit_failure_is_not_swallowed_and_raw_is_not_loaded_twice(world):
+    ch = world.add_channel("a", ids("v", 10))
+    world.bq.fail_next_commit = True
+    with pytest.raises(WriteError, match="ROLLBACK"):
+        run(world, ch)
+    assert len(world.bq.raw) == 2
+
+
+def test_commit_failure_inside_a_channel_stops_the_run(world):
+    """Lỗi ghi xảy ra giữa một kênh không được đếm là lỗi riêng của kênh đó rồi báo SUCCESS."""
+    a, b = world.add_channel("a", ids("a", 500)), world.add_channel("b", ids("b", 500))
+    world.bq.fail_next_commit = True
+    with pytest.raises(WriteError, match="ROLLBACK"):
+        run(world, a, b)
+    assert not world.bq.videos and not world.bq.checkpoints
+    for _ in range(2):
+        run(world, a, b)
+    assert len(world.bq.videos) == 1000

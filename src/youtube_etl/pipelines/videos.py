@@ -1,19 +1,28 @@
-import re, json
-from datetime import datetime, date, timezone
-import uuid
-from itertools import takewhile
-from pathlib import Path
+import re
+from datetime import datetime, timezone
 
-from youtube_etl.api import call, chunked
-from youtube_etl.warehouse import commit_batch, load_rows, query_rows, to_api_response_row
-from  youtube_etl.runs import log_event
+from youtube_etl import checkpoint
+from youtube_etl.api import InvalidPageToken, call, chunked
+from youtube_etl.batch import Batch, Step
+from youtube_etl.checkpoint import SQL_DIR
+from youtube_etl.runs import ErrorGuard, log_api_call, log_event
+from youtube_etl.warehouse import query_rows
 
-SQL_DIR=Path(__file__).resolve().parents[3]/"sql"
-API_RESPONSES_TABLE="${RAW}.api_responses"
 MERGE_VIDEOS=(SQL_DIR/"merge_videos.sql").read_text(encoding="utf-8")
 MERGE_STATS=(SQL_DIR/"merge_video_stats.sql").read_text(encoding="utf-8")
-MERGE_CHECKPOINT=(SQL_DIR/"merge_checkpoint.sql").read_text(encoding="utf-8")
 
+STEPS=[
+    Step("clean.videos", "${RAW}.staging_videos", MERGE_VIDEOS),
+    Step("clean.video_stats_history", "${RAW}.staging_video_stats", MERGE_STATS),
+]
+
+# Chỉ tính video của kênh còn VERIFIED: video của kênh đã bị thay thì kênh mới được thu lại và nhận làm chủ
+SELECT_KNOWN="""
+select v.video_id, v.channel_id
+from `${CLEAN}.videos` v
+join `${CLEAN}.artist_channels` c using (artist_id, channel_id)
+where c.status = "VERIFIED"
+"""
 
 _DUR = re.compile(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
 
@@ -59,92 +68,120 @@ def to_stats_row(item, ch, ctx, now):
 
 PARTS = "snippet,contentDetails,statistics,liveStreamingDetails"
 
-def process_batch(ctx, ch, video_ids, raw_rows, checkpoint=None):
-    batch_id=uuid.uuid4().hex[:12]
+def fetch_videos(ctx, ch, video_ids, batch):
+    """videos.list cho tối đa 50 ID, đưa metadata và stats vào batch."""
+    params={"part": PARTS, "id":",".join(video_ids)}
+    res= call("videos.list", budget=ctx.budget, task="videos", **params)
+    log_api_call(ctx, res, "videos", ch["artist_id"])
+    batch.add_response(res, params)
     now=datetime.now(timezone.utc).isoformat()
-    items=[]
-    if video_ids:
-        params={"part": PARTS, "id":",".join(video_ids)}
-        res= call("videos.list", budget=ctx.budget, task="videos", **params)
-        log_event(ctx, "api_call", task="videos", artist_id=ch["artist_id"],
-                  endpoint=res.endpoint, request_id=res.request_id, units=res.units, attempts=res.attempts)
-        items=res.data.get("items",[])
-        raw_rows.append(to_api_response_row(ctx.run_id, "videos.list", params, res.data, res.units))
-        if len(items)<len(video_ids):
-            log_event(ctx, "video_missing", task="videos", artist_id=ch["artist_id"], missing=len(video_ids) - len(items))
+    items=res.data.get("items",[])
+    batch.add("${RAW}.staging_videos", [to_video_row(i, ch, now) for i in items])
+    batch.add("${RAW}.staging_video_stats", [to_stats_row(i, ch, ctx, now) for i in items])
+    if len(items)<len(video_ids):
+        log_event(ctx, "video_missing", task="videos", artist_id=ch["artist_id"], missing=len(video_ids) - len(items))
 
-    load_rows(API_RESPONSES_TABLE, raw_rows); raw_rows.clear()
-    load_rows("${RAW}.staging_videos",[to_video_row(i, ch, now) for i in items],
-                run_id=ctx.run_id, batch_id=batch_id)
-    load_rows("${RAW}.staging_video_stats", [to_stats_row(i, ch, ctx, now) for i in items],
-              run_id=ctx.run_id, batch_id=batch_id)
-    stmts=[MERGE_VIDEOS, MERGE_STATS] + ([MERGE_CHECKPOINT] if checkpoint else [])
-    commit_batch(stmts, {"run_id": ctx.run_id, "batch_id":batch_id,
-                        "snapshot_date": ctx.snapshot_date, **(checkpoint or {})})
-    ctx.rows_by_table["clean.videos"] +=len(items)
-
-def list_page(ctx, ch, token, raw_rows):
+def list_page(ctx, ch, token, batch):
     params={"part":"contentDetails", "playlistId":ch["uploads_playlist_id"], "maxResults":50}
     if token:
         params["pageToken"]=token
     res = call("playlistItems.list", budget=ctx.budget, task="videos", **params)
-    log_event(ctx, "api_call", task="videos", artist_id=ch["artist_id"],
-              endpoint=res.endpoint, request_id=res.request_id, units=res.units, attempts=res.attempts)
-    raw_rows.append(to_api_response_row(ctx.run_id, "playlistItems.list", params, res.data, res.units))
+    log_api_call(ctx, res, "videos", ch["artist_id"])
+    batch.add_response(res, params)
     ids= [it["contentDetails"]["videoId"] for it in res.data.get("items",[])]
     return ids, res.data.get("nextPageToken")
 
 MAX_NEW_PAGE=5
-def scan_new(ctx, ch, known):
-    if not known:
-        return
-    fresh, token, raw = [], None, []
-    for _ in range(MAX_NEW_PAGE):
-        ids, token =list_page(ctx, ch, token, raw)
-        new_here = list(takewhile(lambda v : v not in known, ids))
-        fresh +=new_here
-        if len(new_here)< len(ids) or not token:
-            break
-    if not fresh:
-        load_rows(API_RESPONSES_TABLE, raw)   # không có video mới vẫn lưu response để đối soát
-        return
-    batches = list(chunked(fresh[::-1], 50))
-    for i,b in enumerate(batches):
-        last= i ==len(batches)-1
-        cp={"task_type":"videos_new", "entity_id":ch["channel_id"],
-            "watermark":json.dumps({"newest_video_id":fresh[0]}),
-            "page_token":None, "cp_status":"DONE"} if last else None
-        process_batch(ctx, ch, b, raw, cp)
-        known.update(b)
+def scan_new(ctx, ch, known, batch):
+    """Thu video mới ở đầu playlist. known: video_id -> channel_id của mọi video đã lưu.
 
-def scan_backlog(ctx, ch, know, cp):
-    if (cp or {}).get("watermark", {}).get("backlog_done"):
-        return
-    token, raw= (cp or {}).get("page_token"),[]
-    for _ in range(ctx.max_backlog_pages):
-        ids, next_token = list_page(ctx, ch, token, raw)
-        done=next_token is None
-        todo = [v for v in ids if v not in know]
-        process_batch(ctx, ch, todo, raw,{
-            "task_type":"videos_backlog", "entity_id":ch["channel_id"],
-            "watermark":json.dumps({"backlog_done":done}), "page_token":next_token,
-            "cp_status":"DONE" if done else "IN_PROCESS"})
-        know.update(todo)
-        if done:
+    Trả checkpoint backlog mới nếu đọc hết MAX_NEW_PAGE trang mà vẫn chưa tới vùng đã lưu, ngược lại trả None.
+    """
+    fresh, token, gap = [], None, None
+    for _ in range(MAX_NEW_PAGE):
+        page_token=token
+        ids, token =list_page(ctx, ch, token, batch)
+        # Playlist không luôn đúng thứ tự thời gian (kênh OAC có video mới nằm dưới video cũ hơn),
+        # nên lấy mọi video chưa biết trong trang thay vì dừng ở video đã biết đầu tiên.
+        new_here = [v for v in ids if v not in known]
+        fresh +=new_here
+        if not token or not new_here or known.get(ids[-1]) == ch["channel_id"]:
             break
+    else:
+        # Còn video mới bên dưới. Mở lại backlog từ trang vừa đọc, nếu không run sau sẽ dừng ở
+        # phần vừa lưu và bỏ sót đoạn này vĩnh viễn.
+        gap={"watermark":{"backlog_done":False}, "page_token":page_token, "status":"IN_PROCESS"}
+        batch.add_checkpoint("videos_backlog", ch["channel_id"], **gap)
+        log_event(ctx, "videos_gap", task="videos", artist_id=ch["artist_id"], channel_id=ch["channel_id"])
+
+    fresh=list(dict.fromkeys(fresh))    # kênh đăng thêm trong lúc quét làm trang bị trôi, ID có thể lặp
+    # Lưu từ cũ đến mới: bị ngắt giữa chừng thì phần còn lại vẫn nằm phía trên vùng đã lưu
+    for ids in chunked(fresh[::-1], 50):
+        fetch_videos(ctx, ch, ids, batch)
+        known.update(dict.fromkeys(ids, ch["channel_id"]))
+    if fresh:
+        batch.add_checkpoint("videos_new", ch["channel_id"], {"newest_video_id":fresh[0]})
+    return gap
+
+MAX_PLAYLIST_PAGES=400  # uploads playlist tối đa 20.000 video
+def scan_backlog(ctx, ch, known, cp, batch):
+    """Đọc tiếp playlist từ page_token trong checkpoint, tối đa max_backlog_pages trang có video mới.
+
+    page_token là của trang đọc cuối cùng, không phải trang kế tiếp. Token của playlist chỉ là số thứ tự, nên khi có
+    video bị gỡ giữa hai run thì các video bên dưới trôi lên trang đã đọc. Đọc lại trang đó tốn 1 unit và không bỏ sót.
+    """
+    if is_backlog_done(cp):
+        return
+    token, resuming, pages = (cp or {}).get("page_token"), True, 0
+    for _ in range(MAX_PLAYLIST_PAGES):
+        if pages >= ctx.max_backlog_pages:
+            return
+        try:
+            ids, next_token = list_page(ctx, ch, token, batch)
+        except InvalidPageToken:
+            if not resuming:
+                raise
+            log_event(ctx, "page_token_expired", task="videos", artist_id=ch["artist_id"], channel_id=ch["channel_id"])
+            token, resuming = None, False
+            continue
+        resuming=False
+        todo = [v for v in dict.fromkeys(ids) if v not in known]
+        if todo:
+            fetch_videos(ctx, ch, todo, batch)
+            known.update(dict.fromkeys(todo, ch["channel_id"]))
+            pages+=1    # trang toàn video đã lưu không tính vào trần, để quét lại từ đầu vẫn tiến được
+        done=next_token is None
+        batch.add_checkpoint("videos_backlog", ch["channel_id"], {"backlog_done":done}, None if done else token,
+                             "DONE" if done else "IN_PROCESS")
+        batch.flush_if_full()   # ghi dần: --max-backlog-pages lớn thì một kênh có thể tới hàng trăm lệnh
+        if done:
+            return
         token = next_token
-def read_checkpoint(task_type, entity_id):
-    rows = query_rows(
-        "SELECT watermark, page_token FROM `${RAW}.pipeline_checkpoints` "
-        "WHERE task_type = @t AND entity_id = @e", {"t": task_type, "e": entity_id})
-    return rows[0] if rows else None
-    
+
+def is_backlog_done(cp):
+    return bool((cp or {}).get("watermark", {}).get("backlog_done"))
+
 def run_videos(ctx, channels):
-    known={ch["channel_id"]:set(r["video_id"] for r in query_rows(
-        "select video_id from `${CLEAN}.videos` where channel_id = @ch",
-        {"ch":ch["channel_id"]})) for ch in channels}
-    for ch in channels:
-        scan_new(ctx, ch, known[ch["channel_id"]])
-    for ch in channels:
-        cp=read_checkpoint("videos_backlog", ch["channel_id"])
-        scan_backlog(ctx, ch, known[ch["channel_id"]], cp)
+    known={r["video_id"]: r["channel_id"] for r in query_rows(SELECT_KNOWN)}
+    backlog=checkpoint.get_many("videos_backlog", [ch["channel_id"] for ch in channels])
+    batch, guard = Batch(ctx, STEPS), ErrorGuard(ctx, "videos")
+    try:
+        alive=[]
+        for ch in channels:
+            cid=ch["channel_id"]
+            if cid not in backlog:      # kênh chưa quét lần nào: backlog bắt đầu từ đầu playlist nên bao cả video mới
+                alive.append(ch)
+                continue
+            with guard.item(artist_id=ch["artist_id"], channel_id=cid):
+                backlog[cid]=scan_new(ctx, ch, known, batch) or backlog[cid]
+                alive.append(ch)
+            batch.flush_if_full()
+        for ch in alive:
+            cp=backlog.get(ch["channel_id"])
+            if is_backlog_done(cp):
+                continue
+            with guard.item(artist_id=ch["artist_id"], channel_id=ch["channel_id"]):
+                scan_backlog(ctx, ch, known, cp, batch)
+        guard.finish()
+    finally:
+        batch.flush()   # hết quota hoặc lỗi thì vẫn lưu phần đã trả tiền

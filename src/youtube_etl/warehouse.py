@@ -31,17 +31,15 @@ def apply_sql(path : str | Path) -> None:
     sql =Path(path).read_text(encoding = 'utf-8')
     get_client().query(render_sql(sql)).result()
 
-def load_rows(table: str, rows: list[dict], run_id: str | None=None,
-                batch_id: str | None=None)->int:
-    # load job JSON, write_append cho table dang ${row}.staging_artists
-    if not rows:
-        return 0
-    
-    stamp = { k: v for k,v in (("run_id", run_id), ("batch_id", batch_id)) if v is not None}
-    rows = [{**r, **stamp} for r in rows]
+@lru_cache(maxsize=None)
+def _get_table(client, name: str):
+    # Schema không đổi trong một run: chỉ đọc một lần cho mỗi bảng
+    return client.get_table(name)
 
+def _start_load(table: str, rows: list[dict]):
+    # load job JSON, write_append cho table dang ${row}.staging_artists
     client =get_client()
-    target = client.get_table(render_sql(table))
+    target = _get_table(client, render_sql(table))
     job_config = bigquery.LoadJobConfig(
         source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
         schema=target.schema, # schema tường minh, không autodetect
@@ -50,15 +48,32 @@ def load_rows(table: str, rows: list[dict], run_id: str | None=None,
         ignore_unknown_values=False,   # thừa cột → lỗi, không lặng lẽ bỏ
         max_bad_records=0,        # 1 dòng hỏng → cả job lỗi
     )
-    job=client.load_table_from_json(rows, target.reference, job_config=job_config)
+    return client.load_table_from_json(rows, target.reference, job_config=job_config)
+
+def _finish_load(table: str, expected: int, job) -> int:
     try:
         job.result()
     except GoogleAPICallError as e:
         raise RuntimeError(f"Load {table} lỗi  (job{job.job_id}): {job.errors or e }") from e
 
-    if job.output_rows != len(rows):
-        raise RuntimeError(f"load {table}:{job.output_rows}/{len(rows)} dòng (job {job.job_id})")
+    if job.output_rows != expected:
+        raise RuntimeError(f"load {table}:{job.output_rows}/{expected} dòng (job {job.job_id})")
     return job.output_rows
+
+def load_rows(table: str, rows: list[dict], run_id: str | None=None,
+                batch_id: str | None=None)->int:
+    if not rows:
+        return 0
+
+    stamp = { k: v for k,v in (("run_id", run_id), ("batch_id", batch_id)) if v is not None}
+    rows = [{**r, **stamp} for r in rows]
+    return _finish_load(table, len(rows), _start_load(table, rows))
+
+def load_many(tables: dict[str, list[dict]]) -> None:
+    """Nạp nhiều bảng song song: khởi động hết các load job rồi mới chờ. Bảng không có dòng thì bỏ qua."""
+    jobs = [(table, len(rows), _start_load(table, rows)) for table, rows in tables.items() if rows]
+    for table, expected, job in jobs:
+        _finish_load(table, expected, job)
 
 def merge(sql:str, params: dict[str, str] | None= None) -> int:
     job_config = bigquery.QueryJobConfig(
@@ -95,7 +110,8 @@ def build_transaction(statements: list[str])-> str:
         "END;"
     )
 
-def commit_batch(statements: list[str], params: dict | None=None)-> int:
+def commit_batch(statements: list[str], params: dict | None=None)-> list[int]:
+    """Chạy các câu DML trong một transaction. Trả số dòng bị tác động của từng câu, đúng thứ tự statements."""
     client=get_client()
     script= render_sql(build_transaction(statements))
     job_config=bigquery.QueryJobConfig(
@@ -106,8 +122,17 @@ def commit_batch(statements: list[str], params: dict | None=None)-> int:
         job.result()
     except GoogleAPICallError as e:
         raise RuntimeError(f"commit_batch đã ROLLBACK (job {job.job_id}): { e}") from e
-    # Script chạy mỗi câu thành một child job; cộng số dòng DML của các câu MERGE
-    return sum(c.num_dml_affected_rows or 0 for c in client.list_jobs(parent_job=job.job_id))
+    # Script chạy mỗi câu thành một child job; BEGIN/COMMIT không phải DML nên có giá trị None
+    children = sorted(client.list_jobs(parent_job=job.job_id), key=lambda c: c.created)
+    return [c.num_dml_affected_rows for c in children if c.num_dml_affected_rows is not None]
+
+def strip_author(obj):
+    """Bỏ mọi trường author* (tên, ảnh, URL, ID kênh của người bình luận) ở mọi cấp. Không sửa obj gốc."""
+    if isinstance(obj, dict):
+        return {k: strip_author(v) for k, v in obj.items() if not k.startswith("author")}
+    if isinstance(obj, list):
+        return [strip_author(v) for v in obj]
+    return obj
 
 def to_api_response_row(run_id, endpoint, params, response, units=1)-> dict:
     now=datetime.now(timezone.utc).isoformat()
@@ -115,7 +140,7 @@ def to_api_response_row(run_id, endpoint, params, response, units=1)-> dict:
         "run_id": run_id,
         "endpoint": endpoint,
         "request_params": params,
-        "response_json": response,
+        "response_json": strip_author(response),
         "item_count": len(response.get("items",[])),
         "page_token": None,
         "quota_units": units,

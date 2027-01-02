@@ -21,9 +21,9 @@ class Settings(BaseSettings):
     API_TIMEOUT_SEC: int =  Field(30, gt=0)
 
     RAW_RETENTION_DAYS: int= 30
-    STATS_RETENTION_DAYS: int = 365
+    STATS_RETENTION_DAYS: int = 30
     COMMENT_RETENTION_DAYS: int = 30
-    REFRESH_AFTER_DAYS: int = 30
+    REFRESH_AFTER_DAYS: int = 25
     AUTHOR_HASH_SALT: SecretStr = SecretStr("")
 
     YOUTUBE_API_KEY_SECRET: str = ""

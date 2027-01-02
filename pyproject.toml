@@ -14,6 +14,7 @@ dependencies=[
     "google-cloud-secret-manager>=2.20",
     "google-api-python-client>=2.130",
     "tenacity>=9.0",
+    "google-cloud-bigquery>=3.25",
 ]
 
 [tool.setuptools.packages.find]

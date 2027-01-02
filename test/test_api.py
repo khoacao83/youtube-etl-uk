@@ -1,14 +1,13 @@
-import json
+import http.client
+import ssl
+import traceback
 import httplib2
 import pytest
+from conftest import http_error
 from googleapiclient.errors import HttpError
 from tenacity import wait_none
 from youtube_etl import api
 from youtube_etl.quota import QuotaBudget
-
-def http_error(status, reason=""):
-    body = {"error": {"code": status, "errors": [{"reason": reason}] if reason else []}}
-    return HttpError(httplib2.Response({"status": status}), json.dumps(body).encode())
 
 class FakeYouTube:
     """youtube.<resource>().list(**p).execute() lần lượt trả/raise theo outcomes."""
@@ -88,3 +87,57 @@ def test_unknown_endpoint(monkeypatch, budget):
     fake(monkeypatch)
     with pytest.raises(ValueError):
         api.call("foo.list", budget=budget)
+
+@pytest.mark.parametrize("error", [
+    http_error(403, "rateLimitExceeded"),
+    http_error(403, "userRateLimitExceeded"),
+    httplib2.ServerNotFoundError("Unable to find the server at youtube.googleapis.com"),
+    ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+    ConnectionResetError(104, "Connection reset by peer"),
+    OSError(101, "Network is unreachable"),
+    http.client.RemoteDisconnected("closed"),
+    http.client.IncompleteRead(b""),
+], ids=lambda e: type(e).__name__)
+def test_temporary_errors_are_retried(monkeypatch, budget, error):
+    f = fake(monkeypatch, error, {"ok": 1})
+    assert api.call("videos.list", budget=budget, id="x").attempts == 2
+    assert f.calls == 2
+
+@pytest.mark.parametrize("error", [
+    http_error(403, "forbidden"),
+    ssl.SSLCertVerificationError(1, "certificate verify failed"),
+], ids=lambda e: type(e).__name__)
+def test_permanent_errors_are_not_retried(monkeypatch, budget, error):
+    f = fake(monkeypatch, error)
+    with pytest.raises(type(error)):
+        api.call("videos.list", budget=budget, id="x")
+    assert f.calls == 1
+
+@pytest.mark.parametrize("reason", ["invalidPageToken", "processingFailure"])
+def test_bad_page_token_has_its_own_error(monkeypatch, budget, reason):
+    fake(monkeypatch, http_error(400, reason), http_error(400, reason))
+    with pytest.raises(api.InvalidPageToken):
+        api.call("commentThreads.list", budget=budget, videoId="v", pageToken="old")
+    with pytest.raises(HttpError):      # không gửi token thì 400 là lỗi khác
+        api.call("commentThreads.list", budget=budget, videoId="v")
+
+def test_api_key_is_sent_in_header_and_never_shown_in_errors(monkeypatch, budget):
+    """HttpError luôn in kèm URL, mà log được chép vào docs/evidence của repo công khai."""
+    sent = []
+
+    def request(self, uri, method="GET", body=None, headers=None, **kw):
+        sent.append((uri, headers))
+        return httplib2.Response({"status": 403}), http_error(403, "forbidden").content
+
+    monkeypatch.setattr(api, "get_api_key", lambda: "KEY-BI-MAT")
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    client = api.get_youtube_client.__wrapped__()
+    monkeypatch.setattr(api, "get_youtube_client", lambda: client)
+
+    with pytest.raises(HttpError) as e:
+        api.call("videos.list", budget=budget, id="x", part="id")
+
+    uri, headers = sent[-1]
+    assert headers["x-goog-api-key"] == "KEY-BI-MAT"
+    shown = uri + repr(e.value) + str(e.value) + "".join(traceback.format_exception(e.value))
+    assert "KEY-BI-MAT" not in shown

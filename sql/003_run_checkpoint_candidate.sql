@@ -2,7 +2,7 @@ create table if not exists `${RAW}.api_responses`(
     run_id string not null, -- khớp với log của lần chạy
     endpoint string not null,   -- "channels.list","playlistItems.list",...
     request_params json,     -- {"id":"...", "part":"..."} ( không chứa API key)
-    response_json json not null,    -- nguyên văn response
+    response_json json not null,    -- response đã bỏ mọi trường author* (tên, ảnh, ID người bình luận)
     item_count int64,   
     page_token string,  -- dùng khi phân trang
     quota_units int64 not null,  -- channels.list =1

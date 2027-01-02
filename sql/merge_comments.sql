@@ -2,6 +2,7 @@ merge `${CLEAN}.comments` T
 using (
     select * from `${RAW}.staging_comments`
     where run_id=@run_id and batch_id=@batch_id
+    qualify row_number() over (partition by comment_id order by fetched_at desc)=1
 ) S 
 on T.comment_id = S.comment_id
 when matched then update SET

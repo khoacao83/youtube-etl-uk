@@ -140,7 +140,8 @@ Thu toàn bộ comment là không khả thi: một MV lớn có thể có hàng 
 | B — Mẫu | Top 5 video theo view mỗi nghệ sĩ, ngoài tầng A | `order=relevance`, lấy một lần | 3 trang/video |
 
 - Mỗi comment ghi `sample_mode` (`FULL_RECENT` hoặc `RELEVANCE_SAMPLE`) để báo cáo không hiểu nhầm là độ phủ đầy đủ.
-- Reply: `commentThreads` chỉ đính kèm vài reply. Chỉ gọi `comments.list?parentId=` khi `totalReplyCount` lớn hơn số reply đã nhận, tối đa 2 trang mỗi thread.
+- Reply: `commentThreads` chỉ đính kèm vài reply. Chỉ gọi `comments.list?parentId=` ở **tầng A** khi `totalReplyCount` lớn hơn số reply đã nhận, tối đa 2 trang mỗi thread và **trần 10 lệnh `comments.list` mỗi video**; **tầng B đặt 0 lệnh `comments.list`** (chỉ giữ reply đính kèm sẵn).
+- Lọc bỏ tên, ảnh đại diện, URL và ID kênh của tác giả trước khi nạp `raw.api_responses`; từ chối lấy comment nếu `AUTHOR_HASH_SALT` rỗng.
 - Ghi `comment_fetch_status` theo video: `COMPLETE`, `PARTIAL_CAPPED`, `DISABLED`, `NO_COMMENTS`, `DEFERRED_QUOTA`, `ERROR`.
 
 ### 4.5. Ước lượng để kiểm tra trên D3
@@ -221,7 +222,7 @@ youtube-etl-uk/
 ├── deploy/systemd/
 │   ├── youtube-etl.service
 │   └── youtube-etl.timer
-└── tests/
+└── test/
     ├── fixtures/         # response API ghi sẵn, không tốn quota
     └── ...
 ```
@@ -246,12 +247,12 @@ Local và VM chạy cùng codebase, chỉ khác biến môi trường.
 | `clean.videos` | `video_id` | cluster `artist_id, channel_id` | Metadata, `video_type`, `is_available`, `removed_at` |
 | `clean.comments` | `comment_id` | partition `DATE(published_at)`, cluster `video_id` | Comment, reply, `parent_comment_id`, `sample_mode` |
 | `clean.video_comment_status` | `video_id` | — | `comment_fetch_status`, số đã thu so với `commentCount` |
-| `clean.video_stats_history` | `video_id + snapshot_date` | partition `snapshot_date`, cluster `artist_id, video_id` | View, like, comment count theo ngày UTC kèm `snapshot_ts` |
+| `clean.video_stats_history` | `video_id + snapshot_date` | partition `snapshot_date` (hết hạn 30 ngày), cluster `artist_id, video_id` | View, like, comment count theo ngày UTC kèm `snapshot_ts` |
 | `raw.api_responses` | `run_id + request_id` | partition `DATE(fetched_at)`, hết hạn 30 ngày | Response để đối soát, gồm `endpoint`, `units` |
 | `raw.staging_*` | `run_id + batch_id` | partition theo ngày, hết hạn 7 ngày | Dữ liệu tạm trước MERGE |
 | `raw.channel_candidates` | `artist_id + channel_id + discovered_run_id` | — | Ứng viên từ search.list, điểm, lý do, trạng thái duyệt |
 | `raw.pipeline_checkpoints` | `task_type + entity_id` | — | Watermark, page token, trạng thái, lỗi gần nhất, `updated_run_id` |
-| `raw.pipeline_runs` | `run_id` | partition `DATE(started_at)` | Thời gian, trạng thái, `quota_day`, unit theo endpoint, dòng xử lý, backlog |
+| `raw.pipeline_runs` | `run_id` | partition `DATE(started_at)` | Thời gian, trạng thái, `quota_day`, unit theo endpoint & theo task (`units_by_task`), dòng xử lý, backlog |
 
 **Cột bổ sung trong `clean.videos`:**
 - `video_type`: `REGULAR`, `SHORT`, `LIVE`, `PREMIERE`, dựa trên `duration` và `liveBroadcastContent`.
@@ -265,7 +266,7 @@ Local và VM chạy cùng codebase, chỉ khác biến môi trường.
 
 ## 8. Quy tắc ghi và transaction
 
-1. Gọi API và lưu response vào bộ nhớ của batch (batch khoảng 200–500 video hoặc 50–100 trang comment).
+1. Gọi API và lưu response vào bộ nhớ của batch (gói **≥ 10 lệnh API/batch**, ví dụ 250–500 video hoặc 5 trang backlog, để tránh chạm trần 1.500 BigQuery load job/bảng/ngày).
 2. Nạp `raw.api_responses` và `raw.staging_*` bằng **load job**, không dùng streaming insert. Load job không tốn phí, không vướng giới hạn DML với streaming buffer và có trần khoảng 1.500 lần nạp/bảng/ngày, nên batch phải đủ lớn.
 3. Chạy một **multi-statement transaction**:
 
@@ -301,8 +302,10 @@ Type=oneshot
 User=etl
 WorkingDirectory=/opt/youtube-etl-uk
 EnvironmentFile=/etc/youtube-etl/env
-ExecStart=/opt/youtube-etl-uk/.venv/bin/python -m youtube_etl run --env prod
+ExecStart=/opt/youtube-etl-uk/.venv/bin/python -m youtube_etl run --task all --trigger timer $ETL_EXTRA_ARGS
 TimeoutStartSec=6h
+TimeoutStopSec=5min
+SuccessExitStatus=75
 ```
 
 - `Type=oneshot` ngăn hai instance chạy chồng nhau. Runner vẫn dùng thêm `flock` cho trường hợp chạy tay.
@@ -355,7 +358,7 @@ sequenceDiagram
 |---|---|---|---|
 | Videos | Phân trang toàn bộ uploads playlist, chia qua nhiều run | Đọc từ đầu playlist, dừng khi gặp `video_id` đã biết | `newest_video_id`, `backlog_page_token`, `backlog_done` |
 | Stats | Batch `videos.list` 50 ID | Như lần đầu, mỗi ngày UTC một lần | `last_snapshot_date` theo kênh |
-| Comments A | `order=time` từ mới đến cũ | Dừng khi `published_at` ≤ watermark | `comment_watermark`, `page_token`, `pages_this_run` |
+| Comments A | `order=time` từ mới đến cũ | Dừng khi `published_at` ≤ watermark | `published_at` (chỉ đẩy khi chạm mốc cũ hoặc hết trang), `pending_newest`, `page_token` |
 | Comments B | `order=relevance`, tối đa 3 trang | Không lấy lại, trừ khi được yêu cầu | `sample_done` |
 | Discovery | Theo điều kiện ở mục 3.3 | Tuân thủ cooldown | `last_search_at`, `calls_used` |
 | Refresh | — | Kiểm tra lại video có `last_checked_at` > 25 ngày | `last_checked_at` |
@@ -449,11 +452,10 @@ Ghi chú:
 
 ## 14. Quota và tuân thủ chính sách
 
-- Xử lý API data theo [YouTube API Services Developer Policies](https://developers.google.com/youtube/terms/developer-policies). **Trước khi chốt schema trên D1**, đọc lại phần yêu cầu về lưu trữ, làm mới và xóa API data, cũng như việc lưu thống kê lịch sử, rồi ghi tóm tắt vào README.
-- Task `refresh` định kỳ kiểm tra lại video và kênh. Video, kênh bị xóa hoặc chuyển private thì đánh dấu và xóa dữ liệu liên quan theo thời hạn chính sách yêu cầu.
-- `raw.api_responses` và staging có partition expiration (30 và 7 ngày).
-- Nếu chính sách giới hạn thời gian lưu cho `video_stats_history` hoặc `comments`, áp dụng partition expiration tương ứng và nêu rõ trong báo cáo.
-- Tối thiểu hóa dữ liệu cá nhân trong comment: chỉ lưu trường cần cho phân tích. Cân nhắc hash `author_channel_id` và không lưu ảnh đại diện. README cần có một đoạn về xử lý dữ liệu cá nhân (UK GDPR là bối cảnh thị trường).
+- Xử lý API data theo [YouTube API Services Developer Policies](https://developers.google.com/youtube/terms/developer-policies) (mục **III.E.4**): mọi dữ liệu lấy bằng API key (bao gồm cả `clean.video_stats_history`) chỉ giữ tối đa **30 ngày** (`STATS_RETENTION_DAYS = 30`, `partition_expiration_days = 30`; `REFRESH_AFTER_DAYS = 25`).
+- Task `refresh` định kỳ kiểm tra lại video và kênh (đủ `PARTS`), và tự động chạy `purge` ở cuối mỗi run (xóa comment theo `fetched_at` kèm reply con, không đặt partition expiration trên `clean.comments`).
+- `raw.api_responses` (đã lọc bỏ PII tác giả) và staging có partition expiration (30 và 7 ngày).
+- Tối thiểu hóa dữ liệu cá nhân trong comment: chỉ lưu trường cần cho phân tích, hash `author_channel_id` bằng SHA-256 kèm `AUTHOR_HASH_SALT` (từ chối chạy nếu salt rỗng) và không lưu ảnh đại diện. README cần có một đoạn về xử lý dữ liệu cá nhân (UK GDPR là bối cảnh thị trường).
 - Không thu thập ngoài phạm vi video, comment công khai và thống kê phục vụ project.
 
 ## 15. Rủi ro và quyết định xử lý

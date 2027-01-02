@@ -1,46 +1,38 @@
-1. Các chính sách cốt lỏi của Youtube
+1. Các chính sách cốt lõi của YouTube (YouTube API Services Developer Policies)
 
 # Thời hạn tối đa được giữ dữ liệu không làm mới là bao lâu?
-  • Chính sách (Section III.E.1 - Storage and Caching):
-  Google quy định không được lưu trữ API data quá 30 ngày (30 calendar days) mà không làm mới (refresh) từ API.
-  • Quyết định: Mọi dữ liệu metadata của Video, Kênh và Comment lưu trong database phải được làm mới định kỳ tối đa 30 ngày một lần (REFRESH_AFTER_DAYS = 30). Nếu sau 30 ngày không thể làm mới (hoặc không còn theo dõi), dữ liệu đó phải
-  bị xóa hoặc vô hiệu hóa.
+  • Chính sách (Section III.E.4 - Storage and Caching):
+  Google quy định không được lưu trữ dữ liệu API (Authorized Data / API Data lấy bằng API key) quá 30 ngày lịch (30 calendar days) mà không làm mới (refresh) hoặc xóa.
+  • Quyết định: Mọi dữ liệu metadata của Video, Kênh và Comment lưu trong database phải được làm mới định kỳ; đặt `REFRESH_AFTER_DAYS = 25` (dự phòng 5 ngày trước mốc 30 ngày khi thiếu quota). Nếu quá 30 ngày không thể làm mới (hoặc không còn theo dõi), dữ liệu phải bị xóa hoặc vô hiệu hóa.
 
-# video_stats_history được giữ bao âu? Có cần cơ chế riêng không?
- • Chính sách (Section III.E.2 - Metrics & Historical Data):
-  Google cho phép lưu trữ số liệu thống kê lịch sử (views, likes, comments count) cho mục đích báo cáo và phân tích xu hướng (analytical/historical trending), miễn là số liệu này được gắn với mốc thời gian cụ thể (snapshot date) và
-  không bị trình bày như số liệu thời gian thực.                                                                                                                                                                                           
-  • Quyết định: Bảng clean.video_stats_history được phép lưu giữ lâu dài (ví dụ: 365 ngày hoặc không giới hạn) phục vụ bài toán vẽ biểu đồ tăng trưởng theo thời gian. Cơ chế riêng: Mỗi ngày chỉ ghi 1 bản ghi snapshot (partition theo
-  snapshot_date), không sửa đổi dữ liệu quá khứ.     
+# `video_stats_history` được giữ bao lâu?
+  • Chính sách (Section III.E.4 & III.E.2):
+  Mục III.E.4 không cho phép lưu quá 30 ngày với số liệu thống kê (views, likes, comments count) lấy bằng API key; mục III.E.2 nói về dữ liệu tổng hợp (aggregated data) chứ không miễn trừ lưu từng bản ghi thô theo video quá 30 ngày.
+  • Quyết định: Đặt `STATS_RETENTION_DAYS = 30` và áp dụng `partition_expiration_days = 30` trên `clean.video_stats_history` (partition theo `snapshot_date`, 1 snapshot mỗi video mỗi ngày UTC, ghi lần đầu thắng).
 
 # Comment và thông tin tác giả cần làm mới hay xóa khi nào?
-Người dùng trên YouTube có quyền sửa, xóa bình luận hoặc xóa tài khoản bất cứ lúc nào. Ứng dụng phải tôn trọng điều này.
-    • Quyết định:
-      • Comment chỉ lưu tối đa 30 ngày (COMMENT_RETENTION_DAYS = 30).
-      • Khi pipeline chạy đợt làm mới, nếu comment không còn tồn tại trên YouTube (người dùng đã xóa), pipeline phải xóa bản ghi đó trong clean.comments.
-      • Bảo vệ danh tính tác giả: Không lưu ảnh đại diện (avatar URL), không lưu tên hiển thị nhạy cảm. Cột author_channel_id phải được băm bằng thuật toán SHA-256 kèm chuỗi Salt bí mật (hash(salt + channel_id)) để phân tích hành vi mà
-      không để lộ danh tính người dùng.
+  • Người dùng trên YouTube có quyền sửa, xóa bình luận hoặc xóa tài khoản bất cứ lúc nào.
+  • Quyết định:
+    • Comment chỉ lưu tối đa 30 ngày (`COMMENT_RETENTION_DAYS = 30`), xóa theo `fetched_at` bằng task `purge` (không đặt partition expiration trên `clean.comments` vì bảng chia partition theo `DATE(published_at)`, sẽ xóa nhầm comment cũ lấy mẫu ở tầng B). Khi xóa comment cha, xóa luôn các reply con để không tạo reply mồ côi.
+    • Bảo vệ danh tính tác giả: Không lưu ảnh đại diện, không lưu tên hiển thị; cột `author_hash` băm SHA-256 kèm `AUTHOR_HASH_SALT` (từ chối chạy nếu salt rỗng). Trước khi nạp `raw.api_responses`, lọc bỏ toàn bộ tên, ảnh đại diện và ID kênh tác giả khỏi payload comment.
 
 # Khi video hoặc kênh bị gỡ thì phải xử lý thế nào?
-    • Chính sách: Khi một video/kênh bị chủ sở hữu xóa hoặc chuyển sang chế độ riêng tư (Private/Deleted), API sẽ trả về lỗi 404 Not Found hoặc trạng thái hạn chế.
-    • Quyết định:
-      • Cập nhật cờ trạng thái status = 'DELETED' hoặc is_available = FALSE.
-      • Xóa các bình luận liên quan thuộc video đó để tránh lưu trữ nội dung đã bị gỡ.
+  • Khi một video/kênh bị xóa hoặc chuyển sang chế độ riêng tư (Private/Deleted), API trả về 404 hoặc không trả về ID đó trong batch thành công.
+  • Quyết định:
+    • Đánh dấu `is_available = FALSE` và ghi `removed_at` cho video (`status = 'UNAVAILABLE'` cho kênh).
+    • Xóa các bình luận liên quan thuộc video đã bị gỡ trong tác vụ `purge`.
 
 
+2. Bảng chốt thời hạn lưu trữ cho từng bảng
 
-2. Bảng chốt thời hạn lưu trữ cho từng bảng (Mục 7 của Kế hoạch)
-  
-  Để đạt tiêu chí Done khi, bảng đối chiếu thời hạn lưu trữ sẽ như sau:
-  
-   Bảng BigQuery                            │ Thời hạn lưu trữ                         │ Cơ chế xử lý                                       │ Lý do theo chính sách
-  ──────────────────────────────────────────┼──────────────────────────────────────────┼────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────
-   clean.artists                            │ Không giới hạn                           │ Cập nhật theo tuần chart                           │ Dữ liệu bảng xếp hạng công khai (YouTube Charts UK), không phải dữ liệu động từ API Data v3.
-   clean.artist_channels                    │ Không giới hạn                           │ Cập nhật khi đổi kênh                              │ Danh mục mapping nghệ sĩ - kênh YouTube chính thức.
-   clean.videos                             │ 30 ngày (hoặc làm mới mỗi 30 ngày)       │ Cập nhật / MERGE đè                                │ Tuân thủ Section III.E.1 (không lưu API data cũ quá 30 ngày).
-   clean.comments                           │ 30 ngày                                  │ Xóa sau 30 ngày hoặc khi gốc bị xóa                │ Tuân thủ bảo vệ quyền riêng tư người dùng và quyền xóa nội dung.
-   clean.video_stats_history                │ 365 ngày (hoặc không giới hạn)           │ Partition theo ngày UTC                            │ Tuân thủ ngoại lệ Section III.E.2 cho dữ liệu phân tích chuỗi thời gian (metrics trending).
-   raw.api_responses                        │ 30 ngày                                  │ Tự động xóa (Table Partition Expiration = 30 days) │ Chỉ lưu raw payload phục vụ audit và debug.
-   raw.staging_*                            │ 7 ngày                                   │ Truncate sau mỗi run MERGE                         │ Dữ liệu trung chuyển tạm thời.
-   raw.pipeline_checkpoints                 │ Không giới hạn                           │ Ghi đè trạng thái mới nhất                         │ Dữ liệu trạng thái vận hành của pipeline, không chứa nội dung YouTube.
-   raw.pipeline_runs                        │ 180 ngày                                 │ Lưu log vận hành                                   │ Dữ liệu giám sát hệ thống (logs/audit).
+| Bảng BigQuery | Thời hạn lưu trữ | Cơ chế xử lý | Lý do theo chính sách |
+|---|---|---|---|
+| `clean.artists` | Không giới hạn | Cập nhật theo tuần chart | Dữ liệu bảng xếp hạng công khai (YouTube Charts UK), không lấy từ API Data v3. |
+| `clean.artist_channels` | Không giới hạn (làm mới mỗi ngày) | Cập nhật / đánh dấu `UNAVAILABLE` | Danh mục mapping nghệ sĩ - kênh YouTube chính thức, kiểm tra hằng ngày qua `refresh_channels`. |
+| `clean.videos` | Làm mới mỗi 25 ngày (≤ 30 ngày) | Cập nhật / MERGE đè, đánh dấu `is_available = FALSE` khi bị gỡ | Tuân thủ Section III.E.4 (không giữ API data chưa làm mới quá 30 ngày). |
+| `clean.comments` | 30 ngày theo `fetched_at` | `purge` xóa theo `fetched_at` (kèm reply con) và khi video bị gỡ | Tuân thủ Section III.E.4 và quyền riêng tư người dùng; không dùng partition expiration để tránh xóa nhầm tầng B. |
+| `clean.video_stats_history` | 30 ngày (`STATS_RETENTION_DAYS = 30`) | `partition_expiration_days = 30` theo `snapshot_date` (UTC) | Tuân thủ Section III.E.4 đối với thống kê lấy bằng API key. |
+| `raw.api_responses` | 30 ngày (`RAW_RETENTION_DAYS = 30`) | `partition_expiration_days = 30` theo `DATE(fetched_at)`; đã lọc PII tác giả | Chỉ lưu raw payload phục vụ audit/debug. |
+| `raw.staging_*` | 7 ngày | `partition_expiration_days = 7` theo `DATE(load_timestamp)` | Dữ liệu trung chuyển tạm thời trước MERGE. |
+| `raw.pipeline_checkpoints` | Không giới hạn | Ghi đè trạng thái mới nhất trong transaction | Dữ liệu trạng thái vận hành, không chứa nội dung YouTube. |
+| `raw.pipeline_runs` | 180 ngày | `partition_expiration_days = 180` | Dữ liệu giám sát và đối soát quota. |

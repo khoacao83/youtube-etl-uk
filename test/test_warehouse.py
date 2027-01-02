@@ -127,12 +127,53 @@ def test_load_rows_raises_on_api_error(monkeypatch):
         warehouse.load_rows("${RAW}.staging_videos", [{"a": 1}])
 
 
-def test_commit_batch_runs_transaction_and_sums_child_dml(monkeypatch):
+def test_schema_is_read_once_per_table(monkeypatch):
+    client = MagicMock()
+    client.get_table.return_value = SimpleNamespace(schema=[], reference="ref")
+    client.load_table_from_json.return_value = MagicMock(output_rows=1)
+    monkeypatch.setattr(warehouse, "get_client", lambda: client)
+
+    for _ in range(3):
+        warehouse.load_rows("${RAW}.staging_videos", [{"a": 1}])
+    assert client.get_table.call_count == 1
+
+
+def test_load_many_starts_every_job_before_waiting(monkeypatch):
+    events = []
+
+    def start(rows, ref, job_config):
+        events.append("start")
+        job = MagicMock(output_rows=len(rows))
+        job.result.side_effect = lambda: events.append("wait")
+        return job
+
+    client = MagicMock()
+    client.get_table.return_value = SimpleNamespace(schema=[], reference="ref")
+    client.load_table_from_json.side_effect = start
+    monkeypatch.setattr(warehouse, "get_client", lambda: client)
+
+    warehouse.load_many({"${RAW}.a": [{"x": 1}], "${RAW}.empty": [], "${RAW}.b": [{"x": 1}, {"x": 2}]})
+
+    assert events == ["start", "start", "wait", "wait"]
+
+
+def test_load_many_fails_when_any_table_fails(monkeypatch):
+    client = MagicMock()
+    client.get_table.return_value = SimpleNamespace(schema=[], reference="ref")
+    client.load_table_from_json.side_effect = lambda rows, ref, job_config: MagicMock(output_rows=1)
+    monkeypatch.setattr(warehouse, "get_client", lambda: client)
+    with pytest.raises(RuntimeError, match="1/2"):
+        warehouse.load_many({"${RAW}.a": [{"x": 1}], "${RAW}.b": [{"x": 1}, {"x": 2}]})
+
+
+def test_commit_batch_returns_rows_of_each_statement_in_order(monkeypatch):
     parent_job = MagicMock(job_id="parent-1")
+    # list_jobs trả job mới nhất trước; BEGIN/COMMIT không phải DML nên num_dml_affected_rows là None
     children = [
-        SimpleNamespace(num_dml_affected_rows=5),
-        SimpleNamespace(num_dml_affected_rows=None),
-        SimpleNamespace(num_dml_affected_rows=1),
+        SimpleNamespace(created=4, num_dml_affected_rows=None),
+        SimpleNamespace(created=3, num_dml_affected_rows=0),
+        SimpleNamespace(created=2, num_dml_affected_rows=5),
+        SimpleNamespace(created=1, num_dml_affected_rows=None),
     ]
     client = MagicMock()
     client.query.return_value = parent_job
@@ -146,7 +187,7 @@ def test_commit_batch_runs_transaction_and_sums_child_dml(monkeypatch):
         params={"run_id": "r1", "batch_id": "b1"},
     )
 
-    assert affected == 6
+    assert affected == [5, 0]
     sql_sent = client.query.call_args.args[0]
     cfg = client.query.call_args.kwargs["job_config"]
     assert "BEGIN TRANSACTION;" in sql_sent
@@ -184,3 +225,20 @@ def test_to_api_response_row_fields():
     assert row["quota_units"] == 1
     assert row["page_token"] is None
     assert row["fetched_at"] == row["load_timestamp"]
+
+
+def test_author_fields_are_stripped_before_storing_raw():
+    comment = {"id": "c1", "snippet": {
+        "textOriginal": "hay quá", "likeCount": 3, "authorDisplayName": "@ten-that",
+        "authorProfileImageUrl": "https://yt3.example/a.jpg", "authorChannelUrl": "http://youtube.com/@ten-that",
+        "authorChannelId": {"value": "UCnguoibinhluan"}}}
+    response = {"items": [{"id": "c1", "snippet": {"topLevelComment": comment, "totalReplyCount": 1},
+                           "replies": {"comments": [comment]}}]}
+
+    row = warehouse.to_api_response_row("run-9", "commentThreads.list", {"videoId": "v"}, response)
+
+    clean = {"id": "c1", "snippet": {"textOriginal": "hay quá", "likeCount": 3}}
+    assert row["response_json"] == {"items": [{
+        "id": "c1", "snippet": {"topLevelComment": clean, "totalReplyCount": 1}, "replies": {"comments": [clean]}}]}
+    # Bản gốc còn nguyên để băm author_hash sau đó
+    assert comment["snippet"]["authorChannelId"] == {"value": "UCnguoibinhluan"}

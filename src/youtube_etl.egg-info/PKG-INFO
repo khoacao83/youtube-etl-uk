@@ -7,6 +7,8 @@ Description-Content-Type: text/markdown
 Requires-Dist: pydantic-settings>=2.0
 Requires-Dist: google-cloud-secret-manager>=2.20
 Requires-Dist: google-api-python-client>=2.130
+Requires-Dist: tenacity>=9.0
+Requires-Dist: google-cloud-bigquery>=3.25
 
 ## Youtube ETL Top 100 UK
 
@@ -45,9 +47,9 @@ Chi tiết và căn cứ chính sách: `docs/data_retention.md`.
 | Bảng | Thời hạn |
 |---|---|
 | `clean.artists`, `clean.artist_channels` | Không giới hạn (danh mục) |
-| `clean.videos` | Làm mới tối đa mỗi 30 ngày |
-| `clean.comments` | 30 ngày, xóa khi bản gốc bị xóa; `author_channel_id` băm SHA-256 kèm salt |
-| `clean.video_stats_history` | 365 ngày, một snapshot mỗi ngày UTC |
+| `clean.videos` | Làm mới mỗi 25 ngày (tối đa 30 ngày) |
+| `clean.comments` | 30 ngày theo `fetched_at`, xóa khi bản gốc bị gỡ; `author_hash` băm SHA-256 kèm salt; lọc PII trước khi lưu `raw.api_responses` |
+| `clean.video_stats_history` | 30 ngày (partition expiration theo `snapshot_date`), một snapshot mỗi ngày UTC |
 | `raw.api_responses` | 30 ngày (partition expiration) |
 | `raw.staging_*` | 7 ngày |
 
@@ -60,7 +62,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 pip install -e .
 
-# 2. Cấu hình: sao chép rồi điền GCP_PROJECT và YOUTUBE_API_KEY_SECRET
+# 2. Cấu hình: sao chép rồi điền GCP_PROJECT, YOUTUBE_API_KEY_SECRET và AUTHOR_HASH_SALT (ít nhất 32 ký tự)
 cp .env.example .env
 
 # 3. Xác thực Google Cloud cho máy local
@@ -82,3 +84,4 @@ API key nằm trong Secret Manager (`youtube-api-key`), không đặt trong repo
 | `python -m youtube_etl verify-channels` | T2: `channels.list` theo batch 50, cập nhật `artist_channels.csv`, MERGE `clean.artist_channels` |
 | `python -m youtube_etl load-channels` | Nạp lại `artist_channels.csv` không gọi API |
 | `python -m youtube_etl check-channels` | So số đếm theo `status` giữa CSV và BigQuery |
+| `python -m youtube_etl run --env dev --artist-id <ids>` | Chạy các pipeline `stats`, `videos`, `comments` theo ngân sách quota và ghi `raw.pipeline_runs` |

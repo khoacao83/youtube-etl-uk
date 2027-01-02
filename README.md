@@ -35,9 +35,9 @@ Chi tiết và căn cứ chính sách: `docs/data_retention.md`.
 | Bảng | Thời hạn |
 |---|---|
 | `clean.artists`, `clean.artist_channels` | Không giới hạn (danh mục) |
-| `clean.videos` | Làm mới tối đa mỗi 30 ngày |
-| `clean.comments` | 30 ngày, xóa khi bản gốc bị xóa; `author_channel_id` băm SHA-256 kèm salt |
-| `clean.video_stats_history` | 365 ngày, một snapshot mỗi ngày UTC |
+| `clean.videos` | Làm mới mỗi 25 ngày (tối đa 30 ngày) |
+| `clean.comments` | 30 ngày theo `fetched_at`, xóa khi bản gốc bị gỡ; `author_hash` băm SHA-256 kèm salt; lọc PII trước khi lưu `raw.api_responses` |
+| `clean.video_stats_history` | 30 ngày (partition expiration theo `snapshot_date`), một snapshot mỗi ngày UTC |
 | `raw.api_responses` | 30 ngày (partition expiration) |
 | `raw.staging_*` | 7 ngày |
 
@@ -50,7 +50,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 pip install -e .
 
-# 2. Cấu hình: sao chép rồi điền GCP_PROJECT và YOUTUBE_API_KEY_SECRET
+# 2. Cấu hình: sao chép rồi điền GCP_PROJECT, YOUTUBE_API_KEY_SECRET và AUTHOR_HASH_SALT (ít nhất 32 ký tự)
 cp .env.example .env
 
 # 3. Xác thực Google Cloud cho máy local

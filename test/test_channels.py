@@ -3,8 +3,10 @@ from pathlib import Path
 
 import pytest
 
+from youtube_etl.pipelines import channels
 from youtube_etl.pipelines.channels import (
-    CSV_COLUMNS, apply_api_result, name_matches, prepare_staging_rows, validate_channels,
+    CSV_COLUMNS, apply_api_result, name_matches, prepare_staging_rows, validate_channels, verify_channels,
+    write_channels_csv,
 )
 
 NOW = "2026-12-10T12:00:00Z"
@@ -86,6 +88,57 @@ def test_staging_skips_rows_without_channel():
     rows = [row(), row(channel_id="", status="NEEDS_DISCOVERY")]
     staged = prepare_staging_rows(rows, "run", NOW, {"UCaaaaaaaaaaaaaaaaaaaaaa": {"video_count": 10}})
     assert len(staged) == 1 and staged[0]["video_count"] == 10 and staged[0]["evidence_url"] is None
+
+
+def test_staging_skips_unresolved_handle():
+    """Handle @... chưa tra được mà nạp vào BigQuery thì thành một channel_id rác."""
+    rows = [row(), row(channel_id="@khong-ton-tai", status="REJECTED")]
+    assert [r["channel_id"] for r in prepare_staging_rows(rows, "run", NOW)] == ["UCaaaaaaaaaaaaaaaaaaaaaa"]
+
+
+@pytest.fixture
+def files(tmp_path):
+    """(ghi CSV kênh rồi trả đường dẫn, đường dẫn artists.csv)"""
+    artists = tmp_path / "artists.csv"
+    artists.write_text("artist_id,artist_name\nuk-20261119-001-eminem,Eminem\n", encoding="utf-8")
+    path = tmp_path / "artist_channels.csv"
+
+    def write(*rows):
+        write_channels_csv(path, rows)
+        return path
+    return write, artists
+
+
+def test_verify_refuses_to_write_duplicate_channels(files, monkeypatch):
+    """Handle và ID cùng trỏ về một kênh: trước đây CSV bị ghi đè trước rồi mới báo lỗi."""
+    write, artists = files
+    cid = "UCaaaaaaaaaaaaaaaaaaaaaa"
+    path = write(row(), row(channel_id="@eminem"))
+    before = path.read_bytes()
+    monkeypatch.setattr(channels, "_fetch_channels",
+                        lambda ids, handles, run_id: ({cid: item("Eminem")}, {"@eminem": cid}, 2))
+    with pytest.raises(ValueError, match="CSV không hợp lệ"):
+        verify_channels(path, artists, "run")
+    assert path.read_bytes() == before
+
+
+def test_verify_rejects_unknown_artist_before_spending_quota(files, monkeypatch):
+    write, artists = files
+    path = write(row(artist_id="uk-go-sai"))
+    monkeypatch.setattr(channels, "_fetch_channels", lambda *a: pytest.fail("không được gọi API"))
+    with pytest.raises(ValueError, match="uk-go-sai"):
+        verify_channels(path, artists, "run")
+
+
+def test_verify_writes_valid_result(files, monkeypatch):
+    write, artists = files
+    path = write(row(channel_id="@eminem"))
+    cid = "UCaaaaaaaaaaaaaaaaaaaaaa"
+    monkeypatch.setattr(channels, "_fetch_channels",
+                        lambda ids, handles, run_id: ({cid: item("Eminem")}, {"@eminem": cid}, 1))
+    res = verify_channels(path, artists, "run")
+    assert [r["channel_id"] for r in res["rows"]] == [cid]
+    assert cid in path.read_text(encoding="utf-8")
 
 
 def test_csv_file_is_valid():
